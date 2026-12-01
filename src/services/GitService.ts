@@ -92,7 +92,7 @@ export class GitService {
    * exit 128 unambiguously means "not in a git repo" — this is a pure query
    * with no other realistic 128 failure mode (no refs, no index, no lock).
    */
-  private async isGitRepo(dir: string): Promise<boolean> {
+  async isGitRepo(dir: string): Promise<boolean> {
     const cached = this.gitRepoCache.get(dir);
     if (cached && Date.now() - cached.timestamp < GitService.GIT_REPO_CACHE_TTL) {
       return cached.isRepo;
@@ -413,10 +413,8 @@ export class GitService {
       let stderr = '';
 
       if (git.stdout) {
-        git.stdout.on('data', (data) => {
-          if (options.binary) stdoutChunks.push(data);
-          else stdout += data.toString();
-        });
+        if (options.binary) git.stdout.on('data', (data: Buffer) => stdoutChunks.push(data));
+        else git.stdout.setEncoding('utf8').on('data', (data: string) => { stdout += data; });
       }
 
       if (git.stderr) {
@@ -704,9 +702,9 @@ export class GitService {
     // Run two git status commands in parallel
     const [untrackedResult, ignoredResult] = await Promise.all([
       // Get all untracked files individually with -uall
-      this.execGit(['status', '--porcelain=v1', '-M', '-uall'], { cwd: dir }),
+      this.execGit(['status', '--porcelain=v1', '-z', '-M', '-uall'], { cwd: dir }),
       // Get ignored files rolled up to directories (without -uall)
-      this.execGit(['status', '--porcelain=v1', '--ignored'], { cwd: dir })
+      this.execGit(['status', '--porcelain=v1', '-z', '--ignored'], { cwd: dir })
     ]);
 
     // Parse untracked files (exclude ignored files from this result)
@@ -743,9 +741,13 @@ export class GitService {
     const result: Array<{ path: string; status: string }> = [];
     const conflictCodes = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU']);
 
-    const lines = stdout.split('\n').filter((l) => l.trim());
-    for (const line of lines) {
-      const gitStatus = line.substring(0, 2);
+    const records = stdout.split('\0');
+    for (let i = 0; i < records.length && records[i]; i++) {
+      const gitStatus = records[i].slice(0, 2);
+      const filepath = records[i].slice(3);
+      // In NUL-delimited porcelain, renames and copies put the destination
+      // first, followed by the source in its own record.
+      if (/[RC]/.test(gitStatus)) i++;
 
       // Skip excluded statuses
       if (excludeStatuses.has(gitStatus)) {
@@ -755,16 +757,6 @@ export class GitService {
       // If includeOnlyStatuses is specified, only include those
       if (includeOnlyStatuses && !includeOnlyStatuses.has(gitStatus)) {
         continue;
-      }
-
-      let filepath = line.substring(3);
-
-      // Handle rename format: "R  old_name -> new_name"
-      if (gitStatus.startsWith('R')) {
-        const renameMatch = filepath.match(/^(.+)\s+->\s+(.+)$/);
-        if (renameMatch) {
-          filepath = renameMatch[2]; // Use new filename
-        }
       }
 
       // Skip if we're filtering for a specific filepath and this isn't it
@@ -1359,7 +1351,7 @@ export class GitService {
    * Returns array of 1 (ignored) or 0 (not ignored) for bandwidth efficiency
    * Handles files inside submodules by routing check-ignore to the submodule dir
    */
-  private async bulkIsIgnored(dir: string, params: any): Promise<number[]> {
+  async bulkIsIgnored(dir: string, params: { filepaths: string[] }): Promise<number[]> {
     const { filepaths } = params;
     if (!Array.isArray(filepaths)) {
       throw createRPCError(ErrorCode.INVALID_PARAMS, 'filepaths must be an array');

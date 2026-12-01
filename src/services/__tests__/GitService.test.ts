@@ -740,6 +740,18 @@ describe('GitService', () => {
       expect(result[0].status).toBeDefined();
     });
 
+    it('returns actual file names for remote Git rows, including rename destinations', async () => {
+      const filename = 'new café file.txt';
+      const destination = 'renamed café file.txt';
+      await fs.writeFile(path.join(repoPath, filename), 'untracked');
+      await execGit(['mv', 'committed.txt', destination], repoPath);
+
+      const statuses = await service.handle('status', { dir: '/repo' }, mockSocket);
+      expect(statuses.map((item: { path: string }) => item.path).sort()).toEqual([filename, destination]);
+      const selected = await service.handle('status', { dir: '/repo', filepath: filename }, mockSocket);
+      expect(selected).toEqual([{ path: filename, status: ' ? ' }]);
+    });
+
     it('should show new untracked files', async () => {
       await fs.writeFile(path.join(repoPath, 'new.txt'), 'content');
 

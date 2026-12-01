@@ -72,8 +72,8 @@ export async function executeRipgrep(
       }, timeout);
     }
 
-    proc.stdout?.on('data', (data) => {
-      stdout += data.toString();
+    proc.stdout?.setEncoding('utf8').on('data', (data: string) => {
+      stdout += data;
     });
 
     proc.stderr?.on('data', (data) => {

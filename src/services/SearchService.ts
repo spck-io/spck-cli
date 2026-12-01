@@ -13,8 +13,9 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { ErrorCode, createRPCError, AuthenticatedSocket } from '../types.js';
 import { logSearchRead } from '../utils/logger.js';
-import { isRipgrepAvailable, executeRipgrepStream } from '../utils/ripgrep.js';
+import { isRipgrepAvailable, executeRipgrep, executeRipgrepStream } from '../utils/ripgrep.js';
 import { toRelativePosixPath } from '../utils/paths.js';
+import { GitService } from './GitService.js';
 
 interface StreamSearchParams {
   glob: string;
@@ -25,6 +26,7 @@ interface StreamSearchParams {
   matchCase: boolean;
   useRegEx: boolean;
   onlyWholeWords: boolean;
+  respectGitignore?: boolean;
 }
 
 interface SearchResult {
@@ -49,6 +51,7 @@ export class SearchService {
   private chunkSize: number;
   private ripgrepAvailable: boolean | null = null;
   private ripgrepForceDisabled: boolean = false;
+  private gitService: GitService;
 
   constructor(
     private rootPath: string = process.cwd(),
@@ -59,6 +62,7 @@ export class SearchService {
     this.maxFileSize = maxFileSize;
     this.chunkSize = chunkSize;
     this.ripgrepForceDisabled = !ripgrepEnabled;
+    this.gitService = new GitService(rootPath);
 
     // Check ripgrep availability on initialization (unless force disabled)
     if (ripgrepEnabled) {
@@ -263,7 +267,7 @@ export class SearchService {
    * Sends results in batches of 50 via RPC notifications
    */
   private async findWithStream(params: StreamSearchParams, socket: AuthenticatedSocket): Promise<void> {
-    const { glob, maxLength, maxResults, searchTerm, matchCase, useRegEx, onlyWholeWords } = params;
+    const { glob, maxLength, maxResults, searchTerm, matchCase, useRegEx, onlyWholeWords, respectGitignore = true } = params;
     const deviceId = socket.data.deviceId;
 
     // Check ripgrep availability
@@ -299,6 +303,10 @@ export class SearchService {
       args.push('--word-regexp');
     }
 
+    if (!respectGitignore) {
+      args.push('--no-ignore-vcs');
+    }
+
     // Add glob pattern
     if (glob) {
       args.push('--glob', glob);
@@ -311,6 +319,14 @@ export class SearchService {
       let batch: SearchResult[] = [];
       let totalResults = 0;
       const searchRoot = this.rootPath;
+      let ignoredPaths: Set<string> | undefined;
+      // Ripgrep's include glob can override an ignore rule on a file. Check those
+      // candidates in a batch before adding any matches to the result limit.
+      if (glob && respectGitignore && await this.gitService.isGitRepo(searchRoot).catch(() => false)) {
+        const { stdout } = await executeRipgrep(searchRoot, ['--files', '--null', '--glob', glob], { timeout: 300000 });
+        const candidates = stdout.split('\0').filter(Boolean).map(file => toRelativePosixPath(searchRoot, path.resolve(searchRoot, file)));
+        ignoredPaths = await this.getIgnoredPaths(candidates);
+      }
 
       // Execute ripgrep with streaming - process results as they arrive
       await executeRipgrepStream(searchRoot, args, {
@@ -332,6 +348,10 @@ export class SearchService {
                 return;
               }
 
+              // rg prints paths relative to its cwd ("./src/a.ts", or ".\\src\\a.ts" on Windows).
+              const relativePath = toRelativePosixPath(searchRoot, path.resolve(searchRoot, data.path.text));
+              if (ignoredPaths?.has(relativePath)) return;
+
               // Process each submatch
               for (const submatch of submatches) {
                 if (totalResults >= maxResults) break;
@@ -346,10 +366,6 @@ export class SearchService {
                 // Calculate match positions relative to trimmed line
                 const relativeMatchStart = matchStart - trimOffset;
                 const relativeMatchEnd = matchEnd - trimOffset;
-
-                // rg prints paths relative to its cwd ("./src/a.ts", or
-                // ".\src\a.ts" on Windows); send "src/a.ts"
-                const relativePath = toRelativePosixPath(searchRoot, path.resolve(searchRoot, data.path.text));
 
                 batch.push({
                   start: {
@@ -446,23 +462,25 @@ export class SearchService {
    * Used as fallback when ripgrep is not available
    */
   private async findWithStreamNode(params: StreamSearchParams, socket: AuthenticatedSocket): Promise<void> {
-    const { glob, maxResults, searchTerm, matchCase, useRegEx, onlyWholeWords } = params;
+    const { glob, maxResults, searchTerm, matchCase, useRegEx, onlyWholeWords, respectGitignore = true } = params;
     const deviceId = socket.data.deviceId;
 
     try {
       // Get all files in the directory
       const files = await this.getAllFiles(this.rootPath, glob);
+      const paths = files.map(file => toRelativePosixPath(this.rootPath, file));
+      const ignoredPaths = respectGitignore ? await this.getIgnoredPaths(paths) : new Set<string>();
 
       let batch: SearchResult[] = [];
       let totalResults = 0;
 
       // Search through each file
-      for (const file of files) {
+      for (const [i, file] of files.entries()) {
         if (totalResults >= maxResults) break;
+        const relativePath = paths[i];
+        if (ignoredPaths.has(relativePath)) continue;
 
         try {
-          const relativePath = toRelativePosixPath(this.rootPath, file);
-
           // Check file size
           const stats = await fs.promises.stat(file);
           if (stats.size === 0 || stats.size > this.maxFileSize || stats.isDirectory()) {
@@ -541,6 +559,13 @@ export class SearchService {
 
       throw error;
     }
+  }
+
+  private async getIgnoredPaths(filepaths: string[]): Promise<Set<string>> {
+    if (!filepaths.length) return new Set();
+    // Search still works when the folder has no Git repository or Git is unavailable.
+    const ignored = await this.gitService.bulkIsIgnored(this.rootPath, { filepaths }).catch(() => []);
+    return new Set(filepaths.filter((_, i) => ignored[i]));
   }
 
   /**

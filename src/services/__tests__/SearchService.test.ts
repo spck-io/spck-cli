@@ -4,7 +4,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
  */
 
 import { SearchService } from '../SearchService.js';
-import { isRipgrepAvailable, executeRipgrepStream } from '../../utils/ripgrep.js';
+import { execFileSync } from 'node:child_process';
+import { isRipgrepAvailable, executeRipgrep, executeRipgrepStream } from '../../utils/ripgrep.js';
 
 // Mock ripgrep utilities to prevent spawning child processes during tests
 vi.mock('../../utils/ripgrep', () => ({
@@ -547,6 +548,62 @@ describe('SearchService - Search Functionality', () => {
       expect([...new Set(results.map((r) => r.path))].sort()).toEqual([
         'file1.txt', 'file2.txt', 'subdir/deeper/deep.txt', 'subdir/nested.txt',
       ]);
+    });
+
+    it('respects Git ignore rules without ripgrep and keeps non-Git projects searchable', async () => {
+      const fs = require('fs/promises');
+      const path = require('path');
+      await fs.writeFile(path.join(testRoot, '.gitignore'), 'file1.txt\nsubdir/\n');
+      const results = collectResults();
+      const search = { ...params, glob: '**/*.txt' };
+      const files = () => [...new Set(results.splice(0).map((result) => result.path))].sort();
+      const allFiles = ['file1.txt', 'file2.txt', 'subdir/nested.txt'];
+
+      await service.handle('findWithStream', search, mockSocket);
+      expect(files()).toEqual(allFiles);
+
+      execFileSync('git', ['init', '--quiet', testRoot]);
+      const gitSearch = new SearchService(testRoot, undefined, undefined, false);
+      await gitSearch.handle('findWithStream', search, mockSocket);
+      expect(files()).toEqual(['file2.txt']);
+
+      await gitSearch.handle('findWithStream', { ...search, respectGitignore: false }, mockSocket);
+      expect(files()).toEqual(allFiles);
+    });
+
+    it('filters ripgrep glob overrides before they use up the result limit', async () => {
+      const fs = require('fs/promises');
+      const path = require('path');
+      execFileSync('git', ['init', '--quiet', testRoot]);
+      await fs.writeFile(path.join(testRoot, '.gitignore'), 'file1.txt\n');
+      const results = collectResults();
+      const search = { ...params, glob: '*.txt', maxResults: 1 };
+      vi.mocked(isRipgrepAvailable).mockResolvedValue(true);
+      vi.mocked(executeRipgrep).mockResolvedValueOnce({ stdout: './file1.txt\0./file2.txt\0', stderr: '', exitCode: 0 });
+      const streamFiles: typeof executeRipgrepStream = async (_cwd, _args, { onLine }) => {
+        for (const file of ['file1.txt', 'file2.txt']) {
+          onLine(JSON.stringify({
+            type: 'match',
+            data: {
+              path: { text: './' + file }, lines: { text: 'test\n' }, line_number: 1, absolute_offset: 0,
+              submatches: [{ start: 0, end: 4 }],
+            },
+          }));
+        }
+        return { exitCode: 0 };
+      };
+      vi.mocked(executeRipgrepStream).mockImplementationOnce(streamFiles).mockImplementationOnce(streamFiles);
+      try {
+        const ripgrepSearch = new SearchService(testRoot);
+        await ripgrepSearch.handle('findWithStream', search, mockSocket);
+        expect(results.splice(0).map(result => result.path)).toEqual(['file2.txt']);
+
+        await ripgrepSearch.handle('findWithStream', { ...search, respectGitignore: false }, mockSocket);
+        expect(results.map(result => result.path)).toEqual(['file1.txt']);
+        expect(vi.mocked(executeRipgrepStream).mock.lastCall?.[1]).toContain('--no-ignore-vcs');
+      } finally {
+        vi.mocked(isRipgrepAvailable).mockResolvedValue(false);
+      }
     });
 
     it('sends ripgrep paths relative to the project root, not the working directory', async () => {
