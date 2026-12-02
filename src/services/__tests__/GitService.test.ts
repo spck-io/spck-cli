@@ -92,6 +92,22 @@ describe('GitService', () => {
     });
   });
 
+  describe('file names Git would quote', () => {
+    it('finds the index entry and lists the file by its name', async () => {
+      const name = 'café notes.txt';
+      await execGit(['init'], repoPath);
+      await execGit(['config', 'user.name', 'Test'], repoPath);
+      await execGit(['config', 'user.email', 'test@example.com'], repoPath);
+      await fs.writeFile(path.join(repoPath, name), 'text');
+      await execGit(['add', '.'], repoPath);
+      await execGit(['commit', '-m', 'add'], repoPath);
+      const oid = await execGit(['rev-parse', `:${name}`], repoPath);
+
+      expect(await service.handle('getOidAtPath', { dir: '/repo', path: name, stage: 0 }, mockSocket)).toEqual({ oid });
+      expect(await service.handle('listFiles', { dir: '/repo' }, mockSocket)).toEqual({ files: [name] });
+    });
+  });
+
   describe('force push', () => {
     it('rejects a normal history rewrite and permits an explicit force push', async () => {
       const remote = path.join(testRoot, 'remote.git');
@@ -704,6 +720,21 @@ describe('GitService', () => {
       const messages = result.commits.map((c: any) => c.commit.message.trim());
       expect(messages).toEqual(['Commit 3', 'Commit 2', 'Commit 1']);
     });
+
+    it('takes no option in place of a depth, remote or object id', async () => {
+      const outside = path.join(testRoot, 'outside.txt');
+      const marker = path.join(testRoot, 'ran');
+      const invalid = { code: ErrorCode.INVALID_PARAMS };
+      await expect(service.handle('log', { dir: '/repo', depth: `-output=${outside}` }, mockSocket)).rejects.toMatchObject(invalid);
+      await expect(service.handle('fetch', { dir: '/repo', remote: `--upload-pack=touch ${marker}` }, mockSocket))
+        .rejects.toMatchObject(invalid);
+      await expect(service.handle('readObject', { dir: '/repo', oid: '--batch-all-objects' }, mockSocket)).rejects.toMatchObject(invalid);
+      await expect(service.handle('addRemote', { dir: '/repo', remote: '-f', url: 'x' }, mockSocket)).rejects.toMatchObject(invalid);
+
+      await expect(fs.access(outside)).rejects.toThrow();
+      await expect(fs.access(marker)).rejects.toThrow();
+      expect(await service.handle('isIgnored', { dir: '/repo', filepath: '-v' }, mockSocket)).toBe(false);
+    });
   });
 
   describe('Git Operations - status', () => {
@@ -747,9 +778,24 @@ describe('GitService', () => {
       await execGit(['mv', 'committed.txt', destination], repoPath);
 
       const statuses = await service.handle('status', { dir: '/repo' }, mockSocket);
-      expect(statuses.map((item: { path: string }) => item.path).sort()).toEqual([filename, destination]);
+      expect(statuses.map((item: { path: string }) => item.path).sort()).toEqual(['committed.txt', filename, destination]);
       const selected = await service.handle('status', { dir: '/repo', filepath: filename }, mockSocket);
       expect(selected).toEqual([{ path: filename, status: ' ? ' }]);
+    });
+
+    it('reports a rename as its source deleted and its destination added, with later edits', async () => {
+      await execGit(['mv', 'committed.txt', 'renamed.txt'], repoPath);
+      expect(await service.handle('status', { dir: '/repo' }, mockSocket)).toEqual([
+        { path: 'renamed.txt', status: 'A  ' }, { path: 'committed.txt', status: 'D  ' },
+      ]);
+
+      await fs.appendFile(path.join(repoPath, 'renamed.txt'), ' edited');
+      expect(await service.handle('status', { dir: '/repo' }, mockSocket)).toEqual([
+        { path: 'renamed.txt', status: 'AM ' }, { path: 'committed.txt', status: 'D  ' },
+      ]);
+      expect(await service.handle('statusCounts', { dir: '/repo' }, mockSocket)).toEqual({
+        conflicts: 0, changes: 2, fileCount: 2,
+      });
     });
 
     it('should show new untracked files', async () => {
@@ -803,6 +849,21 @@ describe('GitService', () => {
       );
 
       expect(result.branches.every((b: string) => b.length > 0)).toBe(true);
+    });
+
+    it('lists only branches with a detached HEAD, and a remote’s branches without its HEAD', async () => {
+      const head = await execGit(['rev-parse', 'HEAD'], repoPath);
+      const current = await execGit(['symbolic-ref', '--short', 'HEAD'], repoPath);
+      await execGit(['branch', 'feature'], repoPath);
+      await execGit(['checkout', '--detach', 'HEAD'], repoPath);
+      await execGit(['update-ref', 'refs/remotes/origin/main', head], repoPath);
+      await execGit(['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main'], repoPath);
+      await execGit(['update-ref', 'refs/remotes/upstream/other', head], repoPath);
+
+      const local = await service.handle('listBranches', { dir: '/repo' }, mockSocket);
+      expect(local.branches).toEqual(['feature', current].sort());
+      const remote = await service.handle('listBranches', { dir: '/repo', remote: 'origin' }, mockSocket);
+      expect(remote.branches).toEqual(['main']);
     });
   });
 

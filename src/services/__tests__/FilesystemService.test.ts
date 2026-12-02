@@ -126,6 +126,39 @@ describe('FilesystemService', () => {
 
       expect(result.exists).toBe(true);
     });
+
+    it('reads a file whose name has "#" in it, and falls back past "?" or "#" only for reads', async () => {
+      await fs.writeFile(path.join(testRoot, 'C'), 'other file');
+      await fs.writeFile(path.join(testRoot, 'C#.md'), 'sharp');
+      await fs.writeFile(path.join(testRoot, 'page.html'), '<html/>');
+
+      const sharp = await service.handle('readFile', { path: '/C#.md' }, mockSocket);
+      expect(sharp.contents).toBe('sharp');
+      const page = await service.handle('readFile', { path: '/page.html?v=2' }, mockSocket);
+      expect(page.contents).toBe('<html/>');
+      const stat = await service.handle('stat', { path: '/page.html#top' }, mockSocket);
+      expect(stat.size).toBe(7);
+    });
+
+    it('never cuts "#" off a path it writes, moves or deletes', async () => {
+      await fs.mkdir(path.join(testRoot, 'src'));
+      await fs.writeFile(path.join(testRoot, 'src', 'keep.ts'), 'code');
+      await fs.writeFile(path.join(testRoot, 'src#backup'), 'old copy');
+      await fs.writeFile(path.join(testRoot, '#notes.txt#'), 'autosave');
+      await fs.writeFile(path.join(testRoot, 'a'), 'unrelated');
+
+      await service.handle('remove', { path: '/src#backup' }, mockSocket);
+      await service.handle('remove', { path: '/#notes.txt#' }, mockSocket);
+      await service.handle('write', { path: '/a#1.txt', contents: 'new' }, mockSocket);
+      await service.handle('mv', { src: '/a#1.txt', target: '/b#2.txt' }, mockSocket);
+      // Gone already: removing it again must not remove "src"
+      await service.handle('remove', { path: '/src#backup' }, mockSocket);
+
+      expect((await fs.readdir(testRoot)).sort()).toEqual(['a', 'b#2.txt', 'src']);
+      expect(await fs.readFile(path.join(testRoot, 'src', 'keep.ts'), 'utf8')).toBe('code');
+      expect(await fs.readFile(path.join(testRoot, 'a'), 'utf8')).toBe('unrelated');
+      expect(await fs.readFile(path.join(testRoot, 'b#2.txt'), 'utf8')).toBe('new');
+    });
   });
 
   describe('File Operations - exists', () => {
@@ -442,6 +475,41 @@ describe('FilesystemService', () => {
 
       const written = await fs.readFile(path.join(testRoot, 'data.bin'));
       expect(written).toEqual(bytes);
+    });
+
+    it('refuses contents over maxFileSize and leaves the file as it was', async () => {
+      service = new FilesystemService(testRoot, { maxFileSize: '1KB' });
+      await fs.writeFile(path.join(testRoot, 'data.json'), 'x'.repeat(900));
+
+      await expect(
+        service.handle('write', { path: '/data.json', contents: 'y'.repeat(1100) }, mockSocket)
+      ).rejects.toMatchObject({ code: ErrorCode.FILE_TOO_LARGE, data: { size: 1100, maxSize: 1024 } });
+      await expect(
+        service.handle('writeBinary', { path: '/data.json', data: Buffer.alloc(2048) }, mockSocket)
+      ).rejects.toMatchObject({ code: ErrorCode.FILE_TOO_LARGE });
+      await expect(
+        service.handle('write', { path: '/new.json', contents: 'y'.repeat(1100) }, mockSocket)
+      ).rejects.toMatchObject({ code: ErrorCode.FILE_TOO_LARGE });
+
+      expect(await fs.readFile(path.join(testRoot, 'data.json'), 'utf8')).toBe('x'.repeat(900));
+      expect(await fs.readdir(testRoot)).toEqual(['data.json']);
+    });
+
+    it('writes a byte order mark when asked, and UTF-16 BE', async () => {
+      const write = (name: string, contents: string, encoding: string, includeBOM: boolean) =>
+        service.handle('write', { path: '/' + name, contents, encoding, includeBOM }, mockSocket);
+      await write('bom.txt', 'hi', 'utf8', true);
+      await write('kept-bom.txt', '\uFEFFhi', 'utf8', true);
+      await write('be.txt', 'hi', 'utf16be', false);
+      await write('be-bom.txt', 'hi', 'utf-16be', true);
+      await write('latin.txt', 'é', 'latin1', true);
+
+      const bytes = async (name: string) => [...await fs.readFile(path.join(testRoot, name))];
+      expect(await bytes('bom.txt')).toEqual([0xEF, 0xBB, 0xBF, 0x68, 0x69]);
+      expect(await bytes('kept-bom.txt')).toEqual([0xEF, 0xBB, 0xBF, 0x68, 0x69]);
+      expect(await bytes('be.txt')).toEqual([0x00, 0x68, 0x00, 0x69]);
+      expect(await bytes('be-bom.txt')).toEqual([0xFE, 0xFF, 0x00, 0x68, 0x00, 0x69]);
+      expect(await bytes('latin.txt')).toEqual([0xE9]);
     });
 
     it('should write empty binary file', async () => {

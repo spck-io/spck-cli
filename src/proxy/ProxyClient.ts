@@ -1141,10 +1141,12 @@ export class ProxyClient {
       this.sendToClient(connectionId, 'rpc', response);
 
     } catch (error: any) {
-      // Send error response
+      // Send error response. Node's errors keep their code ("ENOENT", which
+      // editors check), but their message isn't an own property, so JSON
+      // would drop it.
       const response: JSONRPCResponse = {
         jsonrpc: '2.0',
-        error: error.code && error.message ? error : createRPCError(
+        error: error.code && error.message ? { ...error, code: error.code, message: error.message } : createRPCError(
           ErrorCode.INTERNAL_ERROR,
           error.message || 'Internal error'
         ),
@@ -1284,6 +1286,10 @@ export class ProxyClient {
     // The trade-off: long-lived idle clients accumulate processes. If that
     // ever becomes the dominant cost, add an idle TTL on each service rather
     // than killing eagerly on disconnect.
+    //
+    // What can't wait for this editor to come back is told it is gone: an
+    // agent's permission request it was asked would otherwise never be answered.
+    connection?.socketWrapper?.triggerEvent('disconnect');
 
     // Clean up connection tracking
     this.fastLane.close(data.connectionId, 'client_disconnected', false);
@@ -1299,6 +1305,9 @@ export class ProxyClient {
    * must not outlive it since the relay is what enforces account limits.
    */
   private resetEditorSessions(): void {
+    for (const connection of this.activeConnections.values()) {
+      connection.socketWrapper?.triggerEvent('disconnect');
+    }
     this.fastLane.closeAll();
     this.connectionTransport.clear();
     this.activeConnections.clear();

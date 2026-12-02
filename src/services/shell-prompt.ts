@@ -45,6 +45,10 @@ if [[ $SPCK_USER_ZDOTDIR_SET == 1 ]]; then
 else
   unset ZDOTDIR
 fi
+# /etc/zshrc on macOS put the history file in our directory; use the user's own
+if [[ $HISTFILE == "$SPCK_PROMPT_DIR"/* ]]; then
+  HISTFILE=\${ZDOTDIR:-$HOME}/.zsh_history
+fi
 unset SPCK_ORIGINAL_ZDOTDIR SPCK_ORIGINAL_ZDOTDIR_SET SPCK_USER_ZDOTDIR SPCK_USER_ZDOTDIR_SET SPCK_PROMPT_DIR
 [[ -r \${ZDOTDIR-$HOME}/.zshrc ]] && source "\${ZDOTDIR-$HOME}/.zshrc"
 __spck_compact_prompt() {
@@ -91,7 +95,14 @@ export function createShellLaunch(shell: string, compactPrompt: boolean, parentE
     launch.args = ['-NoLogo', '-NoExit', '-Command', powershellPrompt];
   } else if (name === 'bash' || name === 'zsh') {
     const dir = mkdtempSync(join(tmpdir(), 'spck-prompt-'));
-    launch.cleanup = () => rmSync(dir, { recursive: true, force: true });
+    // Runs when the shell exits, where a throw would end the CLI
+    launch.cleanup = () => {
+      try {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+      } catch (error: any) {
+        console.warn(`Could not remove ${dir}: ${error?.message ?? error}`);
+      }
+    };
     try {
       if (name === 'bash') {
         const file = join(dir, 'bashrc');

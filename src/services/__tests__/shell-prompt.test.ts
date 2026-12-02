@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -46,6 +46,19 @@ describe('compact shell prompts', () => {
     expect(config.args).toEqual([]);
     expect(config.env.ZDOTDIR).toBeUndefined();
     expect(config.env.PS1).toBe(process.env.PS1);
+  });
+
+  // A shell's exit handler runs it, where a throw would end the CLI
+  it.skipIf(process.platform === 'win32' || process.geteuid?.() === 0)('never throws when its files cannot be removed', () => {
+    const config = launch('/bin/zsh');
+    const dir = config.env.SPCK_PROMPT_DIR!;
+    chmodSync(dir, 0o500);
+    try {
+      expect(() => config.cleanup()).not.toThrow();
+      expect(existsSync(dir)).toBe(true);
+    } finally {
+      chmodSync(dir, 0o700);
+    }
   });
 
   it('does not change unknown shells or the parent environment', () => {
@@ -208,6 +221,14 @@ precmd() { printf 'hook-status:%s\\n' "$?"; PROMPT='user@computer: '; }
       expect(result.stdout).toContain(`state:1:loaded:continuation> :${custom ? dotdir : 'unset'}`);
       expect(result.stdout).toContain('alias-ok');
       expect(readFileSync(join(dotdir, '.zshrc'), 'utf8')).toBe(rc);
+    });
+
+    it('keeps the history file the shell would have without the compact prompt', () => {
+      const historyFile = (enabled: boolean) =>
+        run('/bin/zsh', launch('/bin/zsh', enabled), 'print -r -- "history:$HISTFILE"\nexit\n')
+          .stdout.match(/history:(.*)/)?.[1];
+      // macOS's /etc/zshrc puts it in ZDOTDIR, which is our folder while it runs
+      expect(historyFile(true)).toBe(historyFile(false));
     });
 
     it('honors a ZDOTDIR redirected by the user’s .zshenv', () => {

@@ -634,6 +634,64 @@ describe('SearchService - Search Functionality', () => {
         vi.mocked(isRipgrepAvailable).mockResolvedValue(false);
       }
     });
+
+    it('turns the byte offsets ripgrep reports into editor columns', async () => {
+      const line = "const msg = 'L’éditeur 😀'; save(); save();";
+      const bytes = (text: string) => Buffer.byteLength(text, 'utf8');
+      const first = line.indexOf('save');
+      const second = line.lastIndexOf('save');
+      vi.mocked(isRipgrepAvailable).mockResolvedValue(true);
+      vi.mocked(executeRipgrepStream).mockImplementationOnce(async (_cwd, _args, { onLine }) => {
+        onLine(JSON.stringify({
+          type: 'match',
+          data: {
+            path: { text: './fr.js' }, lines: { text: line + '\n' }, line_number: 3, absolute_offset: 100,
+            submatches: [first, second].map((at) => ({
+              start: bytes(line.slice(0, at)), end: bytes(line.slice(0, at + 4)),
+            })),
+          },
+        }));
+        return { exitCode: 0 };
+      });
+      try {
+        const results = collectResults();
+        await new SearchService(testRoot).handle('findWithStream', { ...params, searchTerm: 'save', glob: '' }, mockSocket);
+
+        expect(results.map((r) => [r.value, r.start.column, r.end.column])).toEqual([
+          ['save', first, first + 4], ['save', second, second + 4],
+        ]);
+        for (const r of results) expect(r.line.slice(r.match.start, r.match.end)).toBe('save');
+      } finally {
+        vi.mocked(isRipgrepAvailable).mockResolvedValue(false);
+      }
+    });
+
+    it('stops ripgrep once it has found maxResults matches', async () => {
+      let signal: AbortSignal | undefined;
+      vi.mocked(isRipgrepAvailable).mockResolvedValue(true);
+      vi.mocked(executeRipgrepStream).mockImplementationOnce(async (_cwd, _args, options) => {
+        signal = options.signal;
+        for (let i = 1; i <= 3 && !signal?.aborted; i++) {
+          options.onLine(JSON.stringify({
+            type: 'match',
+            data: {
+              path: { text: `./file${i}.txt` }, lines: { text: 'test\n' }, line_number: 1, absolute_offset: 0,
+              submatches: [{ start: 0, end: 4 }],
+            },
+          }));
+        }
+        return { exitCode: 0 };
+      });
+      try {
+        const results = collectResults();
+        await new SearchService(testRoot).handle('findWithStream', { ...params, glob: '', maxResults: 2 }, mockSocket);
+
+        expect(signal?.aborted).toBe(true);
+        expect(results.map((r) => r.path)).toEqual(['file1.txt', 'file2.txt']);
+      } finally {
+        vi.mocked(isRipgrepAvailable).mockResolvedValue(false);
+      }
+    });
   });
 
   describe('cleanup', () => {

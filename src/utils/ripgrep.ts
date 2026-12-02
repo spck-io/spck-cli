@@ -102,7 +102,8 @@ export async function executeRipgrep(
 
 /**
  * Execute ripgrep search with streaming output
- * Calls onLine for each line of output as it arrives
+ * Calls onLine for each line of output as it arrives. Aborting the signal
+ * stops ripgrep, and the search resolves with what it found until then.
  */
 export async function executeRipgrepStream(
   path: string,
@@ -110,6 +111,7 @@ export async function executeRipgrepStream(
   options: {
     timeout?: number;
     onLine: (line: string) => void;
+    signal?: AbortSignal;
   }
 ): Promise<{ exitCode: number }> {
   const rgCommand = getRipgrepCommand();
@@ -135,9 +137,15 @@ export async function executeRipgrepStream(
       }, timeout);
     }
 
-    // Process stdout line by line as it arrives
-    proc.stdout?.on('data', (data) => {
-      buffer += data.toString();
+    const stop = () => proc.kill();
+    if (options.signal?.aborted) stop();
+    options.signal?.addEventListener('abort', stop, { once: true });
+
+    // Process stdout line by line as it arrives. Decoded as a stream, so a
+    // character split across chunks stays whole.
+    proc.stdout?.setEncoding('utf8').on('data', (data: string) => {
+      if (options.signal?.aborted) return;
+      buffer += data;
       const lines = buffer.split('\n');
 
       // Keep the last incomplete line in the buffer
@@ -145,6 +153,7 @@ export async function executeRipgrepStream(
 
       // Process complete lines
       for (const line of lines) {
+        if (options.signal?.aborted) break;
         if (line.trim()) {
           options.onLine(line);
         }
@@ -157,6 +166,7 @@ export async function executeRipgrepStream(
 
     proc.on('error', (error) => {
       if (timeoutId) clearTimeout(timeoutId);
+      options.signal?.removeEventListener('abort', stop);
       if (!killed) {
         reject(error);
       }
@@ -164,9 +174,10 @@ export async function executeRipgrepStream(
 
     proc.on('close', (code) => {
       if (timeoutId) clearTimeout(timeoutId);
+      options.signal?.removeEventListener('abort', stop);
 
       // Process any remaining buffered data
-      if (buffer.trim()) {
+      if (buffer.trim() && !options.signal?.aborted) {
         options.onLine(buffer);
       }
 

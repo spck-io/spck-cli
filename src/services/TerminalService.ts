@@ -43,6 +43,8 @@ interface TerminalSession {
   // Name the user gave the terminal, which wins over the title
   name: string | null;
   cleanupPrompt(): void;
+  // Settles when the shell has exited and its prompt files are gone
+  whenExited: Promise<void>;
 }
 
 /** One entry of `terminal.list` with `{ details: true }`. */
@@ -271,8 +273,11 @@ export class TerminalService {
     });
 
     // Handle process exit
+    let exitedNow!: () => void;
+    const whenExited = new Promise<void>((resolve) => { exitedNow = resolve; });
     ptyProcess.onExit(({ exitCode }) => {
       launch.cleanup();
+      exitedNow();
       const session = this.sessions.get(terminalId);
       if (session) {
         session.exited = true;
@@ -307,6 +312,7 @@ export class TerminalService {
       title: '',
       name: null,
       cleanupPrompt: launch.cleanup,
+      whenExited,
     });
 
     // Send initial buffer
@@ -329,17 +335,18 @@ export class TerminalService {
       throw createRPCError(ErrorCode.PERMISSION_DENIED, 'Permission denied');
     }
 
-    // Kill PTY process if still running
-    if (!session.exited) {
-      session.pty.kill();
-    }
-    session.cleanupPrompt();
-
-    // Clean up
+    // Forget it first, so a failure below can't leave a closed terminal listed
     this.sessions.delete(params.terminalId);
-
     if (this.activeTerminalId === params.terminalId) {
       this.activeTerminalId = null;
+    }
+
+    // A running shell still writes its history on the way out; its exit
+    // handler removes the prompt files after that
+    if (session.exited) {
+      session.cleanupPrompt();
+    } else {
+      session.pty.kill();
     }
   }
 
@@ -603,15 +610,29 @@ export class TerminalService {
   }
 
   /**
-   * Cleanup all terminals
+   * Cleanup all terminals. Resolves once the shells have exited and their
+   * prompt files are gone, or after the kill grace period.
    */
-  cleanup(): void {
+  async cleanup(): Promise<void> {
+    const exits: Promise<void>[] = [];
     for (const session of this.sessions.values()) {
-      if (!session.exited) {
+      if (session.exited) {
+        session.cleanupPrompt();
+      } else {
+        // As in destroy, the exit handler removes the prompt files
         session.pty.kill();
+        exits.push(session.whenExited);
       }
-      session.cleanupPrompt();
     }
     this.sessions.clear();
+    if (exits.length === 0) return;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, KILL_GRACE_MS);
+      timer.unref?.();
+      Promise.all(exits).then(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
   }
 }

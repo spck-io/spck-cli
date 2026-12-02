@@ -328,9 +328,14 @@ export class SearchService {
         ignoredPaths = await this.getIgnoredPaths(candidates);
       }
 
+      // Stops ripgrep once the results are in, rather than after it has
+      // walked the whole tree
+      const enough = new AbortController();
+
       // Execute ripgrep with streaming - process results as they arrive
       await executeRipgrepStream(searchRoot, args, {
         timeout: 300000, // 5 minute timeout for large searches
+        signal: enough.signal,
         onLine: (line: string) => {
           if (totalResults >= maxResults) return;
 
@@ -352,12 +357,18 @@ export class SearchService {
               const relativePath = toRelativePosixPath(searchRoot, path.resolve(searchRoot, data.path.text));
               if (ignoredPaths?.has(relativePath)) return;
 
+              // ripgrep counts UTF-8 bytes; the editor counts UTF-16 code units
+              const lineBytes = Buffer.from(lineText, 'utf8');
+              const toColumn = lineBytes.length === lineText.length
+                ? (offset: number) => offset
+                : (offset: number) => lineBytes.subarray(0, offset).toString('utf8').length;
+
               // Process each submatch
               for (const submatch of submatches) {
                 if (totalResults >= maxResults) break;
 
-                const matchStart = submatch.start;
-                const matchEnd = submatch.end;
+                const matchStart = toColumn(submatch.start);
+                const matchEnd = toColumn(submatch.end);
                 const matchValue = lineText.substring(matchStart, matchEnd);
 
                 // Trim line to show context around match
@@ -376,9 +387,10 @@ export class SearchService {
                     row: data.line_number - 1,
                     column: matchEnd
                   },
+                  // Byte offsets in the file, as ripgrep gives them
                   range: {
-                    start: data.absolute_offset + matchStart,
-                    end: data.absolute_offset + matchEnd
+                    start: data.absolute_offset + submatch.start,
+                    end: data.absolute_offset + submatch.end
                   },
                   line: trimmedLine,
                   value: matchValue,
@@ -390,6 +402,7 @@ export class SearchService {
                 });
 
                 totalResults++;
+                if (totalResults >= maxResults) enough.abort();
 
                 if (batch.length >= 25) {
                   socket.emit('rpc', {

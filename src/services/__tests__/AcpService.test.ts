@@ -1,15 +1,18 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AcpService } from '../AcpService.js';
+import { ProxySocketWrapper } from '../../proxy/ProxySocketWrapper.js';
 import type { AuthenticatedSocket } from '../../types.js';
 
-const { request, stop } = vi.hoisted(() => ({ request: vi.fn(), stop: vi.fn() }));
+const { request, stop, agentRequests } = vi.hoisted(() => ({
+  request: vi.fn(), stop: vi.fn(), agentRequests: [] as Array<(method: string, params: unknown) => Promise<unknown>>,
+}));
 vi.mock('../AcpProcess.js', () => ({
   AcpProcess: class {
     start() {}
     request = request;
     stop = stop;
     onNotification() {}
-    onRequest() {}
+    onRequest(handler: (method: string, params: unknown) => Promise<unknown>) { agentRequests.push(handler); }
   },
 }));
 
@@ -77,6 +80,18 @@ describe('ACP model discovery and selection', () => {
   it('does not change an already selected model', async () => {
     await service.newSession({ chatId: 'chat', model: 'fast' }, {} as AuthenticatedSocket);
     expect(request.mock.calls.some(([method]) => method === 'session/set_config_option')).toBe(false);
+    await service.cleanup();
+  });
+
+  it('cancels a permission request when the editor that was asked disconnects', async () => {
+    const editor = new ProxySocketWrapper('connection-1', 'user-1', vi.fn(), 'device-1');
+    await service.newSession({ chatId: 'chat' }, editor as unknown as AuthenticatedSocket);
+
+    const answer = agentRequests.at(-1)!('session/request_permission', { options: [] });
+    // ProxyClient tells the editor's socket when the relay says it is gone
+    editor.triggerEvent('disconnect');
+
+    await expect(answer).resolves.toEqual({ outcome: { outcome: 'cancelled' } });
     await service.cleanup();
   });
 

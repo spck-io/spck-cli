@@ -352,6 +352,31 @@ describe('RPCRouter', () => {
         RPCRouter.cleanupTerminalService(otherSocket);
       }).not.toThrow();
     });
+
+    it('stops every device’s terminals when the CLI shuts down', async () => {
+      const cleanups = [vi.fn().mockResolvedValue(undefined), vi.fn().mockResolvedValue(undefined)];
+      for (const [i, cleanup] of cleanups.entries()) {
+        MockTerminalService.mockImplementationOnce(function () { return { handle: mockTerminalHandle, cleanup }; } as any);
+        await RPCRouter.route(createRequest('terminal.create', {}, i), { ...mockSocket, data: { uid: 'u', deviceId: `device-${i}` } });
+      }
+
+      await RPCRouter.cleanup();
+
+      for (const cleanup of cleanups) expect(cleanup).toHaveBeenCalledOnce();
+      expect(RPCRouter.getTerminalSummaries()).toEqual([]);
+    });
+  });
+
+  describe('File watcher', () => {
+    it('keeps the CLI running when the watcher reports an error', () => {
+      const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const chokidar = (RPCRouter as any).fileWatcher.watcher;
+
+      expect(() => chokidar.emit('error', Object.assign(new Error('EMFILE: too many open files, watch'), { code: 'EMFILE' })))
+        .not.toThrow();
+      expect(logged).toHaveBeenCalled();
+      logged.mockRestore();
+    });
   });
 
   describe('Edge Cases', () => {

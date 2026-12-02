@@ -48,7 +48,9 @@ export class FilesystemService {
 
     try {
       // Validate and sandbox path
-      const safePath = params.path ? await this.validatePath(params.path) : undefined;
+      const safePath = !params.path ? undefined
+        : FilesystemService.READS_WITH_URL_SUFFIX.has(method) ? await this.validateReadPath(params.path)
+        : await this.validatePath(params.path);
 
       switch (method) {
         case 'exists':
@@ -151,11 +153,9 @@ export class FilesystemService {
    * Prevents directory traversal and symlink escape attacks
    */
   private async validatePath(userPath: string): Promise<string> {
-    // Strip query string and fragment (cache-busters sent by the browser)
-    const cleanPath = userPath.split('?')[0].split('#')[0];
-
-    // Editor paths are POSIX and rooted at the project ("/src/a.ts")
-    const relative = toRelativeClientPath(cleanPath);
+    // Editor paths are POSIX and rooted at the project ("/src/a.ts"). "#" and
+    // "?" are ordinary file name characters here.
+    const relative = toRelativeClientPath(userPath);
 
     // Prevent directory traversal
     if (relative.includes('..')) {
@@ -185,6 +185,26 @@ export class FilesystemService {
     return path.join(realRoot, relative);
   }
 
+  /**
+   * Reads that a preview can make for a URL, which may end in a cache-buster
+   * or a fragment ("logo.png?b=1", "page.html#top"). Editors send those as
+   * they are, so these reads fall back to the path before the "?" or "#"
+   * when no file has the exact name. Writes, moves and deletes never do.
+   */
+  private static readonly READS_WITH_URL_SUFFIX = new Set([
+    'exists', 'stat', 'lstat', 'readFile', 'readFileBinary', 'getFileHash',
+  ]);
+
+  private async validateReadPath(userPath: string): Promise<string> {
+    const withoutSuffix = userPath.split('?')[0].split('#')[0];
+    if (withoutSuffix === userPath) return this.validatePath(userPath);
+    // A file with the exact name wins, and is checked like any other path
+    const relative = toRelativeClientPath(userPath);
+    const exists = !relative.includes('..') &&
+      await fs.lstat(path.resolve(this.rootPath, relative)).then(() => true, () => false);
+    return this.validatePath(exists ? userPath : withoutSuffix);
+  }
+
   /** Whether the config lets links in the project lead outside it (off unless turned on) */
   private followsLinksOutsideRoot(): boolean {
     return this.config?.followLinksOutsideRoot === true;
@@ -202,7 +222,7 @@ export class FilesystemService {
    */
   private async validateNewName(userPath: string): Promise<string> {
     const safePath = await this.validatePath(userPath);
-    const requested = toRelativeClientPath(userPath.split('?')[0].split('#')[0]);
+    const requested = toRelativeClientPath(userPath);
     const onDisk = toRelativePosixPath(await this.getRealRootPath(), safePath);
     // Anything but case differing means a link was followed
     if (requested === onDisk || requested.toLowerCase() !== onDisk.toLowerCase()) return safePath;
@@ -516,12 +536,26 @@ export class FilesystemService {
 
     const encoding = params.encoding || 'utf8';
     const atomic = params.atomic || false;
+    const data = typeof params.contents === 'string'
+      ? FilesystemService.encodeText(params.contents, encoding, params.includeBOM === true)
+      : params.contents;
+
+    // Refuse oversized contents before writing, so the file keeps what it had
+    const maxSize = parseFileSize(this.config.maxFileSize);
+    const size = ArrayBuffer.isView(data) ? data.byteLength : 0;
+    if (size > maxSize) {
+      throw createRPCError(
+        ErrorCode.FILE_TOO_LARGE,
+        `File too large: ${size} bytes (max: ${this.config.maxFileSize})`,
+        { size, maxSize }
+      );
+    }
 
     // Write file (atomic or regular)
     if (atomic) {
-      await writeFileAtomic(safePath, params.contents, { encoding });
+      await writeFileAtomic(safePath, data);
     } else {
-      await fs.writeFile(safePath, params.contents, encoding);
+      await fs.writeFile(safePath, data);
     }
 
     // Set executable if requested
@@ -532,23 +566,6 @@ export class FilesystemService {
     // Return metadata
     const stats = await fs.stat(safePath);
 
-    // Check total file size after write to prevent bypass via multiple writes
-    const maxSize = parseFileSize(this.config.maxFileSize);
-    if (stats.size > maxSize) {
-      // Rollback: delete the oversized file
-      try {
-        await fs.unlink(safePath);
-      } catch (unlinkError) {
-        // Ignore unlink errors (file might be locked)
-      }
-
-      throw createRPCError(
-        ErrorCode.FILE_TOO_LARGE,
-        `File exceeds maximum size after write: ${stats.size} bytes (max: ${this.config.maxFileSize})`,
-        { size: stats.size, maxSize }
-      );
-    }
-
     const contents = await fs.readFile(safePath);
     const sha256 = crypto.createHash('sha256').update(contents).digest('hex');
 
@@ -558,6 +575,19 @@ export class FilesystemService {
       size: stats.size,
       sha256,
     };
+  }
+
+  /**
+   * The bytes for text the editor saves in an encoding. Node has no UTF-16
+   * BE, so that is UTF-16 LE with each pair swapped. With includeBOM, a UTF
+   * encoding starts with a byte order mark, unless the text has one already.
+   */
+  private static encodeText(text: string, encoding: string, includeBOM: boolean): Buffer {
+    if (includeBOM && /^utf/i.test(encoding) && !text.startsWith('\uFEFF')) {
+      text = '\uFEFF' + text;
+    }
+    if (/^utf-?16be$/i.test(encoding)) return Buffer.from(text, 'utf16le').swap16();
+    return Buffer.from(text, encoding as BufferEncoding);
   }
 
   /**
@@ -605,14 +635,14 @@ export class FilesystemService {
         );
       }
 
-      // Write file (atomic or regular)
+      // Write file (atomic or regular). The patch gives the bytes, so the
+      // encoding plays no part (and Node would reject one it lacks, as utf16be).
       const atomic = params.atomic || false;
-      const encoding = params.encoding || 'utf8';
 
       if (atomic) {
-        await writeFileAtomic(safePath, patchedContents, { encoding });
+        await writeFileAtomic(safePath, patchedContents);
       } else {
-        await fs.writeFile(safePath, patchedContents, encoding);
+        await fs.writeFile(safePath, patchedContents);
       }
 
       // Return metadata

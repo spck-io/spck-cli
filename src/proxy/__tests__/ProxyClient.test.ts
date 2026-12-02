@@ -885,6 +885,38 @@ describe('ProxyClient Security', () => {
       client.forceCleanup();
     });
 
+    it('tells services an editor is gone, whether it left or the relay dropped it', async () => {
+      const client = await setupClient();
+      await connectEditor('conn-1', 'device-aaaaaaaa');
+      await connectEditor('conn-2', 'device-bbbbbbbb');
+      const gone = vi.fn();
+      for (const id of ['conn-1', 'conn-2']) {
+        (client as any).activeConnections.get(id).socketWrapper.on('disconnect', () => gone(id));
+      }
+
+      await triggerEvent('client_disconnected', { connectionId: 'conn-1' });
+      expect(gone.mock.calls).toEqual([['conn-1']]);
+      await triggerEvent('disconnect', 'transport close');
+      expect(gone.mock.calls).toEqual([['conn-1'], ['conn-2']]);
+      client.forceCleanup();
+    });
+
+    it('sends the message of a Node error, which JSON would drop, with its code', async () => {
+      await setupClient();
+      await connectEditor('conn-1', 'device-aaaaaaaa');
+      const nodeError = await import('fs/promises').then((fs) => fs.rmdir('/no/such/folder')).catch((error) => error);
+      mockRPCRouter.route.mockRejectedValueOnce(nodeError);
+      mockSocket.emit.mockClear();
+
+      await triggerEvent('client_message', { connectionId: 'conn-1', data: createSignedRPCMessage(TEST_SECRET, 'fs.rmdir', {}, 7) });
+
+      const [, sent] = mockSocket.emit.mock.calls.find(([event]: [string]) => event === 'rpc');
+      expect(JSON.parse(JSON.stringify(sent.data))).toEqual(expect.objectContaining({
+        id: 7,
+        error: expect.objectContaining({ code: 'ENOENT', message: expect.stringContaining('ENOENT') }),
+      }));
+    });
+
     it('refuses Fast Lane offers once Fast Lane is turned off in the running config', async () => {
       const options = { ...defaultOptions, config: { ...defaultOptions.config, fastLane: { enabled: true } } };
       const client = await setupClient(options as any);

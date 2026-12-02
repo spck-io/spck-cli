@@ -448,6 +448,29 @@ describe('TerminalService', () => {
       });
     });
 
+    it('forgets a running terminal at once and leaves its prompt files to the exiting shell', async () => {
+      const cleanupPrompt = vi.mocked(createShellLaunch).mock.results.at(-1)!.value.cleanup;
+      await service.handle('activate', { terminalId });
+      await service.handle('destroy', { terminalId });
+
+      expect(service.getSummaries()).toEqual([]);
+      // zsh is still writing its history into that folder
+      expect(cleanupPrompt).not.toHaveBeenCalled();
+
+      ptyExitHandler!({ exitCode: 129 });
+      expect(cleanupPrompt).toHaveBeenCalledOnce();
+      expect(mockSocket.emit).not.toHaveBeenCalledWith('rpc', expect.objectContaining({ method: 'terminal.exited' }));
+    });
+
+    it('forgets an exited terminal even if removing its prompt files fails', async () => {
+      ptyExitHandler!({ exitCode: 0 });
+      const cleanupPrompt = vi.mocked(createShellLaunch).mock.results.at(-1)!.value.cleanup;
+      cleanupPrompt.mockImplementation(() => { throw new Error('ENOTEMPTY'); });
+
+      await expect(service.handle('destroy', { terminalId })).rejects.toThrow('ENOTEMPTY');
+      expect(service.getSummaries()).toEqual([]);
+    });
+
     it('should not kill process if already exited', async () => {
       // Simulate exit
       if (ptyExitHandler) {
@@ -981,6 +1004,21 @@ describe('TerminalService', () => {
 
       const result = await service.handle('list', {});
       expect(result).toEqual([]);
+    });
+
+    it('waits for running shells to exit, which remove their prompt files', async () => {
+      await service.handle('create', { cols: 80, rows: 24 });
+      const cleanupPrompt = vi.mocked(createShellLaunch).mock.results.at(-1)!.value.cleanup;
+      let stopped = false;
+      const cleanup = service.cleanup().then(() => { stopped = true; });
+
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(stopped).toBe(false);
+      expect(cleanupPrompt).not.toHaveBeenCalled();
+
+      ptyExitHandler!({ exitCode: 129 });
+      await cleanup;
+      expect(cleanupPrompt).toHaveBeenCalledOnce();
     });
   });
 });

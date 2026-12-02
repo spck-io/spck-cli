@@ -465,7 +465,7 @@ export class GitService {
    * Read commit object
    */
   private async readCommit(dir: string, params: any): Promise<any> {
-    const { stdout } = await this.execGit(['cat-file', 'commit', params.oid], { cwd: dir });
+    const { stdout } = await this.execGit(['cat-file', 'commit', this.sanitizeRef(params.oid)], { cwd: dir });
     const commit = this.parseCommit(stdout);
     return {
       oid: params.oid,
@@ -532,7 +532,7 @@ export class GitService {
    */
   private async readObject(dir: string, params: any): Promise<any> {
     const { oid, encoding } = params;
-    const { stdoutBuffer } = await this.execGit(['cat-file', '-p', oid], { cwd: dir, binary: true });
+    const { stdoutBuffer } = await this.execGit(['cat-file', '-p', this.sanitizeRef(oid)], { cwd: dir, binary: true });
     const bytes = stdoutBuffer!;
 
     return {
@@ -562,14 +562,15 @@ export class GitService {
     try {
       // If stage is provided, read from git index at that stage
       if (stage !== undefined) {
-        const { stdout } = await this.execGit(['ls-files', '--stage', path], { cwd: dir });
+        // NUL-delimited, so Git doesn't quote names like "café.txt"
+        const { stdout } = await this.execGit(['ls-files', '-z', '--stage', '--', path], { cwd: dir });
 
         // Parse output: <mode> <hash> <stage> <path>
         // Example: "100644 abc123... 0	path/to/file.txt"
-        const lines = stdout.split('\n').filter(l => l.trim());
+        const lines = stdout.split('\0').filter(l => l.trim());
 
         for (const line of lines) {
-          const match = line.match(/^(\d+)\s+([a-f0-9]+)\s+(\d+)\s+(.+)$/);
+          const match = line.match(/^(\d+)\s+([a-f0-9]+)\s+(\d+)\t(.+)$/s);
           if (match) {
             const fileStage = parseInt(match[3], 10);
             const filePath = match[4];
@@ -586,7 +587,7 @@ export class GitService {
 
       // If tree is provided, read from tree object (original behavior)
       if (tree) {
-        const { stdout } = await this.execGit(['ls-tree', tree, path], { cwd: dir });
+        const { stdout } = await this.execGit(['ls-tree', this.sanitizeRef(tree), '--', path], { cwd: dir });
         const match = stdout.trim().match(/^(\d+)\s+(\w+)\s+([a-f0-9]+)\s+(.+)$/);
         if (match) {
           return { oid: match[3] };
@@ -605,8 +606,11 @@ export class GitService {
   private async listFiles(dir: string, params: any): Promise<any> {
     const { ref } = params;
     try {
-      const { stdout } = await this.execGit(['ls-tree', '-r', '--name-only', ref || 'HEAD'], { cwd: dir });
-      const files = stdout.split('\n').filter(f => f.trim());
+      // NUL-delimited, so Git doesn't quote names like "café.txt"
+      const { stdout } = await this.execGit(
+        ['ls-tree', '-r', '-z', '--name-only', ref ? this.sanitizeRef(ref) : 'HEAD'], { cwd: dir }
+      );
+      const files = stdout.split('\0').filter(f => f.trim());
       return { files };
     } catch (error) {
       return { files: [] };
@@ -656,7 +660,12 @@ export class GitService {
     ];
 
     if (params.depth) {
-      args.push(`-${params.depth}`);
+      // A number only: "-" + text would reach Git as an option, like --output=<file>
+      const depth = Number(params.depth);
+      if (!Number.isInteger(depth) || depth < 1) {
+        throw createRPCError(ErrorCode.INVALID_PARAMS, 'depth must be a positive integer');
+      }
+      args.push(`--max-count=${depth}`);
     }
 
     const { stdout } = await this.execGit(args, { cwd: dir });
@@ -741,14 +750,27 @@ export class GitService {
     const result: Array<{ path: string; status: string }> = [];
     const conflictCodes = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU']);
 
+    // In NUL-delimited porcelain, renames and copies put the destination
+    // first, followed by the source in its own record. The editor knows no
+    // renames or copies: their destination was added (and may have changed
+    // since), and a rename's source was deleted.
     const records = stdout.split('\0');
+    const rows: Array<[string, string]> = [];
     for (let i = 0; i < records.length && records[i]; i++) {
       const gitStatus = records[i].slice(0, 2);
       const filepath = records[i].slice(3);
-      // In NUL-delimited porcelain, renames and copies put the destination
-      // first, followed by the source in its own record.
-      if (/[RC]/.test(gitStatus)) i++;
+      if (/[RC]/.test(gitStatus)) {
+        const source = records[++i];
+        if (gitStatus[0] === 'R' || gitStatus[0] === 'C') {
+          rows.push(['A' + gitStatus[1], filepath]);
+          if (gitStatus[0] === 'R' && source) rows.push(['D ', source]);
+          continue;
+        }
+      }
+      rows.push([gitStatus, filepath]);
+    }
 
+    for (const [gitStatus, filepath] of rows) {
       // Skip excluded statuses
       if (excludeStatuses.has(gitStatus)) {
         continue;
@@ -811,19 +833,9 @@ export class GitService {
           status = 'MD';
           break;
 
-        // Renamed - check if file was new (not in HEAD)
-        case 'R ':
-          // For renamed files, check if they existed in HEAD
-          // If not in HEAD, treat as Added instead of Renamed
-          status = await this.isFileInHead(dir, filepath) ? 'R ' : 'A ';
-          break;
+        // Renamed or copied in the working tree only (intent-to-add files)
         case ' R':
           status = ' R';
-          break;
-
-        // Copied
-        case 'C ':
-          status = 'C ';
           break;
         case ' C':
           status = ' C';
@@ -1107,31 +1119,21 @@ export class GitService {
    * to match isomorphic-git behavior (e.g. 'main' instead of 'origin/main')
    */
   private async listBranches(dir: string, params: any): Promise<any> {
-    const args = params.remote ? ['branch', '-r'] : ['branch'];
-    const { stdout } = await this.execGit(args, { cwd: dir });
-
-    const remote = params.remote;
-    const remotePrefix = remote ? `${remote}/` : '';
+    // Full ref names, not `git branch` output, which also lists a detached
+    // HEAD ("(HEAD detached at 1a2b3c4)") and marks branches checked out in
+    // other worktrees with "+ "
+    const { stdout } = await this.execGit(
+      ['for-each-ref', '--format=%(refname)', params.remote ? 'refs/remotes/' : 'refs/heads/'],
+      { cwd: dir }
+    );
+    const prefix = params.remote ? `refs/remotes/${params.remote}/` : 'refs/heads/';
 
     const branches = stdout
       .split('\n')
-      .map((line) => line.trim().replace(/^\* /, ''))
-      .filter((line) => line)
-      .filter((line) => {
-        // When listing remote branches, filter to only the specified remote
-        // and exclude HEAD pointer lines like "origin/HEAD -> origin/main"
-        if (remote) {
-          return line.startsWith(remotePrefix) && !line.includes(' -> ');
-        }
-        return true;
-      })
-      .map((line) => {
-        // Strip remote prefix to match isomorphic-git behavior
-        if (remote && line.startsWith(remotePrefix)) {
-          return line.substring(remotePrefix.length);
-        }
-        return line;
-      });
+      .filter((ref) => ref.startsWith(prefix))
+      .map((ref) => ref.slice(prefix.length))
+      // A remote's HEAD only points at its default branch
+      .filter((name) => name && !(params.remote && name === 'HEAD'));
 
     return { branches };
   }
@@ -1231,7 +1233,7 @@ export class GitService {
    */
   private async addRemote(dir: string, params: any): Promise<{ success: boolean }> {
     const { remote, url } = params;
-    await this.execGit(['remote', 'add', remote, url], { cwd: dir });
+    await this.execGit(['remote', 'add', '--', this.sanitizeRef(remote), url], { cwd: dir });
     return { success: true };
   }
 
@@ -1240,7 +1242,7 @@ export class GitService {
    */
   private async deleteRemote(dir: string, params: any): Promise<{ success: boolean }> {
     const { remote } = params;
-    await this.execGit(['remote', 'remove', remote], { cwd: dir });
+    await this.execGit(['remote', 'remove', this.sanitizeRef(remote)], { cwd: dir });
     return { success: true };
   }
 
@@ -1263,7 +1265,7 @@ export class GitService {
   private async resetHead(dir: string, params: any, socket: AuthenticatedSocket): Promise<{ success: boolean }> {
     const { branch, oid } = params;
     const sanitizedBranch = this.sanitizeRef(branch);
-    await this.execGit(['update-ref', `refs/heads/${sanitizedBranch}`, oid], { cwd: dir });
+    await this.execGit(['update-ref', `refs/heads/${sanitizedBranch}`, this.sanitizeRef(oid)], { cwd: dir });
 
     socket.broadcast.emit('rpc', {
       jsonrpc: '2.0',
@@ -1320,13 +1322,13 @@ export class GitService {
       if (match) {
         const subDir = path.join(dir, match.submodulePath);
         // Exit code 0 = ignored, exit code 1 = not ignored
-        const result = await this.execGit(['check-ignore', match.relativePath], { cwd: subDir, acceptExitCodes: [1] });
+        const result = await this.execGit(['check-ignore', '--', match.relativePath], { cwd: subDir, acceptExitCodes: [1] });
         return result.code === 0;
       }
     }
 
     // Exit code 0 = ignored, exit code 1 = not ignored
-    const result = await this.execGit(['check-ignore', filepath], { cwd: dir, acceptExitCodes: [1] });
+    const result = await this.execGit(['check-ignore', '--', filepath], { cwd: dir, acceptExitCodes: [1] });
     return result.code === 0;
   }
 
@@ -1492,22 +1494,6 @@ export class GitService {
   }
 
   /**
-   * Check if a file exists in HEAD commit
-   * Used to determine if a renamed file is truly new or was previously committed
-   */
-  private async isFileInHead(dir: string, filepath: string): Promise<boolean> {
-    try {
-      // Use git ls-tree to check if file exists in HEAD
-      // This is faster than checking out or reading the entire tree
-      const { stdout } = await this.execGit(['ls-tree', 'HEAD', '--', filepath], { cwd: dir });
-      return stdout.trim().length > 0;
-    } catch (error) {
-      // File doesn't exist in HEAD or no commits yet
-      return false;
-    }
-  }
-
-  /**
    * Get default author from git config
    */
   private async getDefaultAuthor(dir: string): Promise<{ name: string; email: string }> {
@@ -1528,7 +1514,8 @@ export class GitService {
    * Push to remote
    */
   private async push(dir: string, params: any, socket: AuthenticatedSocket): Promise<{ success: boolean }> {
-    const remote = params.remote || 'origin';
+    // A remote that starts with "-" would be an option, like --receive-pack=<command>
+    const remote = this.sanitizeRef(params.remote || 'origin');
     const args = ['push'];
     if (params.force === true) args.push('--force');
     args.push(remote);
@@ -1556,7 +1543,8 @@ export class GitService {
    * Pull from remote
    */
   private async pull(dir: string, params: any, socket: AuthenticatedSocket): Promise<any> {
-    const remote = params.remote || 'origin';
+    // A remote that starts with "-" would be an option, like --upload-pack=<command>
+    const remote = this.sanitizeRef(params.remote || 'origin');
     const args = ['pull'];
 
     if (params.fastForwardOnly) {
@@ -1641,7 +1629,8 @@ export class GitService {
    * Fetch from remote
    */
   private async fetch(dir: string, params: any, socket: AuthenticatedSocket): Promise<{ success: boolean }> {
-    const remote = params.remote || 'origin';
+    // A remote that starts with "-" would be an option, like --upload-pack=<command>
+    const remote = this.sanitizeRef(params.remote || 'origin');
 
     await this.execGitWithAskpass(['fetch', remote], socket, { cwd: dir });
 

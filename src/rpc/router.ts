@@ -113,8 +113,9 @@ export class RPCRouter {
   }
 
   /**
-   * Shut down the file watcher and stop agents. Called on graceful disconnect;
-   * resolves once the agents have stopped.
+   * Shut down the file watcher and stop agents, terminals and language
+   * servers. Called on graceful disconnect; resolves once the agents have
+   * stopped and the shells have exited (removing their prompt files).
    */
   static cleanup(): Promise<void> {
     if (this.fileWatcher) {
@@ -122,11 +123,22 @@ export class RPCRouter {
       this.fileWatcher = null;
     }
     this.broadcastCallback = null;
-    return this.acpService?.cleanup().catch(() => undefined) ?? Promise.resolve();
+    const terminals = Array.from(this.terminalServices.values(), (service) => service.cleanup());
+    this.terminalServices.clear();
+    this.currentSockets.clear();
+    return Promise.all([
+      this.acpService?.cleanup().catch(() => undefined),
+      this.languageServerService?.cleanup(),
+      ...terminals,
+    ]).then(() => undefined);
   }
 
   private static startFileWatcher(rootPath: string): void {
     this.fileWatcher = new FileWatcher(rootPath, ['.git', '.spck-editor', 'node_modules']);
+
+    // The watcher logs its errors (too many open files, Linux's inotify watch
+    // limit) and keeps watching. Unheard, an 'error' event would end the CLI.
+    this.fileWatcher.on('error', () => {});
 
     this.fileWatcher.on('change', (filePath: string) => {
       const rel = toClientPath(rootPath, filePath);
