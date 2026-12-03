@@ -53,6 +53,11 @@ function formatTimeUntilReset(resetTime?: number): string {
 const KILL_TIMEOUT = 5000; // 5 seconds
 const SECRET_LENGTH = 44; // ~262 bits of entropy
 const ALPHANUMERIC = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+// A binary stream over the relay waits while this much is still waiting to
+// go out on the relay socket, as Fast Lane does, so a large file isn't
+// queued in memory all at once.
+const RELAY_HIGH_WATER = 4 * 1024 * 1024;
+const RELAY_DRAIN_POLL_MS = 10;
 
 // Alphanumeric only, so the secret survives double-click selection and copy/paste.
 // crypto.randomInt is uniform, so no modulo bias.
@@ -1173,9 +1178,19 @@ export class ProxyClient {
     const sizeMB = iterable.size ? `~${Math.round(iterable.size / 1024 / 1024 * 10) / 10}MB` : '?';
     console.log(`📦 Binary streaming: ${total} chunks (${sizeMB}) for request ${requestId}`);
 
+    const connection = this.activeConnections.get(connectionId);
+    const editorStillThere = () => connection !== undefined && this.activeConnections.get(connectionId) === connection;
+
     try {
       let index = 0;
       for await (const chunk of iterable) {
+        // Leaving the loop closes the file. Nobody can receive the rest once
+        // the editor is gone, and while the relay is down Socket.IO would
+        // hold every emit in memory.
+        if (!editorStillThere()) {
+          console.log(`📦 Binary streaming stopped after ${index} of ${total} chunks: the editor or the relay disconnected`);
+          return;
+        }
         // Bypass sendToClient/needsChunking — both transports carry Buffers
         // natively (Socket.IO attachments / Fast Lane binary blobs).
         this.emitRpcFrame(connectionId, {
@@ -1189,6 +1204,8 @@ export class ProxyClient {
         index++;
         if (this.connectionTransport.get(connectionId) === 'fastlane') {
           await this.fastLane.whenWritable(connectionId);
+        } else {
+          await this.whenRelayWritable(editorStillThere);
         }
       }
     } catch (error: any) {
@@ -1199,6 +1216,32 @@ export class ProxyClient {
         error: createRPCError(ErrorCode.INTERNAL_ERROR, error.message || 'Binary stream error'),
       });
     }
+  }
+
+  /**
+   * Resolves once the relay socket has less than RELAY_HIGH_WATER bytes
+   * waiting to go out, or as soon as keepWaiting() is false. Socket.IO's own
+   * "drain" event can't tell: it fires as soon as data reaches the WebSocket,
+   * so this looks at the WebSocket's buffer too. A stalled socket ends with a
+   * disconnect (Socket.IO's ping timeout), which ends the wait.
+   */
+  private async whenRelayWritable(keepWaiting: () => boolean): Promise<void> {
+    while (this.socket?.connected && keepWaiting() && this.relayBufferedBytes() >= RELAY_HIGH_WATER) {
+      await new Promise((resolve) => setTimeout(resolve, RELAY_DRAIN_POLL_MS));
+    }
+  }
+
+  /** Bytes the relay socket has been given but not yet sent. */
+  private relayBufferedBytes(): number {
+    const engine = (this.socket as any)?.io?.engine;
+    const ws = engine?.transport?.ws;
+    let bytes = typeof ws?.bufferedAmount === 'number' ? ws.bufferedAmount : 0;
+    for (const packet of engine?.writeBuffer ?? []) {
+      const data = packet?.data;
+      if (typeof data === 'string') bytes += data.length;
+      else if (data && typeof data.byteLength === 'number') bytes += data.byteLength;
+    }
+    return bytes;
   }
 
   /**
