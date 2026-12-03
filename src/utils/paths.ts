@@ -30,6 +30,15 @@ export function toRelativeClientPath(clientPath: string, p: PathModule = nodePat
   return nodePath.posix.normalize(slashed).replace(/^\/+/, '');
 }
 
+/**
+ * Whether a relative path climbs out with a ".." segment. Only a whole
+ * segment counts: "[...slug].tsx" and "notes..md" are ordinary names. On
+ * Windows, backslashes separate segments too.
+ */
+export function hasParentSegment(relative: string, p: PathModule = nodePath): boolean {
+  return relative.split(isWindowsPaths(p) ? /[\\/]/ : '/').includes('..');
+}
+
 /** Resolve an editor path ("/src/a.ts") to an absolute host path under root. */
 export function resolveClientPath(root: string, clientPath: string, p: PathModule = nodePath): string {
   return p.resolve(root, toRelativeClientPath(clientPath, p));

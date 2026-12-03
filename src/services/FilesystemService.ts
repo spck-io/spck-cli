@@ -11,7 +11,7 @@ import writeFileAtomic from 'write-file-atomic';
 import { AuthenticatedSocket, ErrorCode, createRPCError, linkOutsideRootError } from '../types.js';
 import { parseFileSize } from '../config/config.js';
 import { logFsRead, logFsWrite } from '../utils/logger.js';
-import { isPathInside, linksStayInside, toRelativeClientPath, toRelativePosixPath } from '../utils/paths.js';
+import { hasParentSegment, isPathInside, linksStayInside, toRelativeClientPath, toRelativePosixPath } from '../utils/paths.js';
 
 export class FilesystemService {
   private resolvedRootPath: string;
@@ -158,7 +158,7 @@ export class FilesystemService {
     const relative = toRelativeClientPath(userPath);
 
     // Prevent directory traversal
-    if (relative.includes('..')) {
+    if (hasParentSegment(relative)) {
       throw createRPCError(ErrorCode.INVALID_PATH, 'Invalid path: directory traversal not allowed');
     }
 
@@ -200,7 +200,7 @@ export class FilesystemService {
     if (withoutSuffix === userPath) return this.validatePath(userPath);
     // A file with the exact name wins, and is checked like any other path
     const relative = toRelativeClientPath(userPath);
-    const exists = !relative.includes('..') &&
+    const exists = !hasParentSegment(relative) &&
       await fs.lstat(path.resolve(this.rootPath, relative)).then(() => true, () => false);
     return this.validatePath(exists ? userPath : withoutSuffix);
   }
@@ -271,7 +271,7 @@ export class FilesystemService {
         try {
           // Normalize relative path and prevent traversal
           const normalized = path.normalize(relativePath);
-          if (normalized.includes('..')) return 0;
+          if (hasParentSegment(normalized)) return 0;
 
           // Resolve against validated base path
           const absolute = path.resolve(basePath, normalized);
@@ -828,14 +828,19 @@ export class FilesystemService {
       const realRoot = await this.getRealRootPath();
 
       // Breadth-first traversal using a queue
-      let queue: string[] = [safePath];
+      // Each folder remembers its real path and the folder it was reached
+      // from, so a link that leads back to one of its own ancestors (a loop)
+      // is listed but not entered
+      type DirNode = { dir: string; real: string; parent: DirNode | null };
+      let queue: DirNode[] = [{ dir: safePath, real: await fs.realpath(safePath), parent: null }];
 
       while (queue.length > 0 && (limit === null || results.length < limit)) {
         // Process current level
         const currentLevel = queue;
         queue = [];  // New queue for next level
 
-        for (const currentPath of currentLevel) {
+        for (const node of currentLevel) {
+          const currentPath = node.dir;
           // Early exit if limit reached
           if (limit !== null && results.length >= limit) {
             break;
@@ -871,9 +876,14 @@ export class FilesystemService {
             }
 
             if (stats.isDirectory()) {
-              // Add to next level queue, unless it's a link leading outside the root
-              if (!entry.isSymbolicLink() || !(await this.leadsOutsideRoot(entryPath))) {
-                queue.push(entryPath);
+              // Add to next level queue, unless it's a link leading outside the root or back up the path
+              if (!entry.isSymbolicLink()) {
+                queue.push({ dir: entryPath, real: path.join(node.real, name), parent: node });
+              } else if (!(await this.leadsOutsideRoot(entryPath))) {
+                const real = await fs.realpath(entryPath).catch(() => null);
+                if (real !== null && !FilesystemService.leadsBackUp(real, node)) {
+                  queue.push({ dir: entryPath, real, parent: node });
+                }
               }
 
               // Convert to relative path using real root
@@ -907,6 +917,19 @@ export class FilesystemService {
       }
       throw error;
     }
+  }
+
+  /**
+   * Whether a linked folder's real path is a folder that contains the one the
+   * link sits in, or one the walk passed through to get there: entering it
+   * would list the same folders again, without end.
+   */
+  private static leadsBackUp(real: string, from: { real: string; parent: any } | null): boolean {
+    if (from && isPathInside(real, from.real)) return true;
+    for (let node = from; node; node = node.parent) {
+      if (node.real === real) return true;
+    }
+    return false;
   }
 
   /**

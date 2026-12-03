@@ -10,7 +10,7 @@ import * as os from 'os';
 import * as crypto from 'crypto';
 import { AuthenticatedSocket, ErrorCode, createRPCError, linkOutsideRootError } from '../types.js';
 import { logGitRead, logGitWrite } from '../utils/logger.js';
-import { isPathInside, linksStayInside, toRelativeClientPath } from '../utils/paths.js';
+import { hasParentSegment, isPathInside, linksStayInside, toRelativeClientPath } from '../utils/paths.js';
 import { GitCommandError, classifyGitFailure } from '../utils/git-errors.js';
 
 interface ExecGitOptions {
@@ -346,7 +346,7 @@ export class GitService {
   private validateGitDir(dir: string): string {
     // Editor paths are POSIX and rooted at the project ("/src")
     const relative = toRelativeClientPath(dir);
-    if (relative.includes('..')) {
+    if (hasParentSegment(relative)) {
       throw createRPCError(ErrorCode.INVALID_PATH, 'Invalid path: directory traversal not allowed');
     }
 

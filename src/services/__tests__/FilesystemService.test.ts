@@ -62,6 +62,19 @@ describe('FilesystemService', () => {
       });
     });
 
+    it('opens, saves and lists names that contain dots, like catch-all routes', async () => {
+      await fs.mkdir(path.join(testRoot, 'app', '[...slug]'), { recursive: true });
+      await fs.writeFile(path.join(testRoot, 'app', '[...slug]', 'page.tsx'), 'page');
+      await fs.writeFile(path.join(testRoot, 'notes..md'), 'notes');
+
+      expect((await service.handle('readFile', { path: '/app/[...slug]/page.tsx' }, mockSocket)).contents).toBe('page');
+      await service.handle('write', { path: '/app/[...slug]/page.tsx', contents: 'edited' }, mockSocket);
+      expect(await fs.readFile(path.join(testRoot, 'app', '[...slug]', 'page.tsx'), 'utf8')).toBe('edited');
+      expect((await service.handle('readdir', { path: '/app/[...slug]' }, mockSocket)).entries).toEqual(['page.tsx']);
+      expect((await service.handle('readFile', { path: '/notes..md' }, mockSocket)).contents).toBe('notes');
+      expect(await service.handle('bulkExists', { path: '/', paths: ['app/[...slug]/page.tsx', 'notes..md'] }, mockSocket)).toEqual([1, 1]);
+    });
+
     it('should prevent access outside root directory', async () => {
       // The path validation happens during normalization
       // When path escapes root, it gets clamped to root, so file won't exist
@@ -876,6 +889,36 @@ describe('FilesystemService', () => {
 
       expect(result.some((f: string) => f.includes('.git'))).toBe(false);
       expect(result.some((f: string) => f.includes('node_modules'))).toBe(false);
+    });
+
+    it('lists each file once when links inside the project loop back up', async () => {
+      await fs.mkdir(path.join(testRoot, 'loops', 'src'), { recursive: true });
+      await fs.writeFile(path.join(testRoot, 'loops', 'src', 'a.js'), '');
+      // Two links back up would branch without end if followed
+      await fs.symlink('..', path.join(testRoot, 'loops', 'src', 'up1'), 'junction');
+      await fs.symlink('..', path.join(testRoot, 'loops', 'src', 'up2'), 'junction');
+      // Two folders whose links lead to each other
+      await fs.mkdir(path.join(testRoot, 'loops', 'a'));
+      await fs.mkdir(path.join(testRoot, 'loops', 'b'));
+      await fs.writeFile(path.join(testRoot, 'loops', 'b', 'b.txt'), '');
+      await fs.symlink(path.join(testRoot, 'loops', 'b'), path.join(testRoot, 'loops', 'a', 'to-b'), 'junction');
+      await fs.symlink(path.join(testRoot, 'loops', 'a'), path.join(testRoot, 'loops', 'b', 'to-a'), 'junction');
+
+      const files = await service.handle('readdirDeep', { path: '/loops', folders: false }, mockSocket);
+      expect(files.sort()).toEqual(['loops/a/to-b/b.txt', 'loops/b/b.txt', 'loops/src/a.js']);
+
+      const all = await service.handle('readdirDeep', { path: '/loops' }, mockSocket);
+      expect(all).toEqual(expect.arrayContaining(['loops/src/up1', 'loops/src/up2', 'loops/a/to-b', 'loops/a/to-b/to-a']));
+    });
+
+    it('still lists what is inside a link to another folder in the project', async () => {
+      await fs.mkdir(path.join(testRoot, 'shared'));
+      await fs.writeFile(path.join(testRoot, 'shared', 'util.js'), '');
+      await fs.mkdir(path.join(testRoot, 'pkg'));
+      await fs.symlink(path.join(testRoot, 'shared'), path.join(testRoot, 'pkg', 'shared'), 'junction');
+
+      const files = await service.handle('readdirDeep', { path: '/pkg', folders: false }, mockSocket);
+      expect(files).toEqual(['pkg/shared/util.js']);
     });
 
     it('should throw error for non-existing directory', async () => {

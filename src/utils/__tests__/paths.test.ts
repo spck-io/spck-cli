@@ -8,6 +8,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { pathToFileURL } from 'url';
 import {
+  hasParentSegment,
   hostPathKey,
   isMainModule,
   isPathInside,
@@ -71,6 +72,25 @@ describe('paths', () => {
 
     it('treats backslashes as file name characters on POSIX', () => {
       expect(toRelativeClientPath('/a\\b.txt', posix)).toBe('a\\b.txt');
+    });
+  });
+
+  describe('hasParentSegment', () => {
+    it('finds a ".." segment anywhere in the path', () => {
+      expect(hasParentSegment('../etc/passwd', posix)).toBe(true);
+      expect(hasParentSegment('a/../../b', posix)).toBe(true);
+      expect(hasParentSegment('..', posix)).toBe(true);
+      expect(hasParentSegment('..\\Windows', win32)).toBe(true);
+      expect(hasParentSegment('a/..\\b', win32)).toBe(true);
+    });
+
+    it('allows names that only contain dots, like catch-all routes', () => {
+      expect(hasParentSegment('pages/[...slug].tsx', posix)).toBe(false);
+      expect(hasParentSegment('app/[...slug]/page.tsx', posix)).toBe(false);
+      expect(hasParentSegment('notes..md', posix)).toBe(false);
+      expect(hasParentSegment('.../x', posix)).toBe(false);
+      expect(hasParentSegment('a\\..', posix)).toBe(false);
+      expect(hasParentSegment('src\\[...slug].tsx', win32)).toBe(false);
     });
   });
 
