@@ -27,6 +27,8 @@ interface StreamSearchParams {
   useRegEx: boolean;
   onlyWholeWords: boolean;
   respectGitignore?: boolean;
+  // The editor's ID for this search, sent back in its notifications
+  searchId?: string;
 }
 
 interface SearchResult {
@@ -289,9 +291,16 @@ export class SearchService {
     }
   }
 
-  /** Send a search notification, unless a newer search from the editor stopped this one */
-  private notify(socket: AuthenticatedSocket, stopped: AbortSignal, method: 'search.results' | 'search.error', params: any): void {
-    if (!stopped.aborted) socket.emit('rpc', { jsonrpc: '2.0', method, params });
+  /**
+   * Send a search notification, unless a newer search from the editor
+   * stopped this one. It carries the editor's search ID when it sent one, so
+   * an editor can run a new search without waiting for the last to end.
+   * Editors that send none get the notifications as before.
+   */
+  private notify(socket: AuthenticatedSocket, stopped: AbortSignal, searchId: unknown, method: 'search.results' | 'search.error', params: any): void {
+    if (stopped.aborted) return;
+    const tagged = typeof searchId === 'string' && searchId.length <= 100 ? { ...params, searchId } : params;
+    socket.emit('rpc', { jsonrpc: '2.0', method, params: tagged });
   }
 
   private async findWithStreamRipgrep(params: StreamSearchParams, socket: AuthenticatedSocket, stopped: AbortSignal): Promise<void> {
@@ -426,7 +435,7 @@ export class SearchService {
                 if (totalResults >= maxResults) enough.abort();
 
                 if (batch.length >= 25) {
-                  this.notify(socket, stopped, 'search.results', { results: batch, done: false });
+                  this.notify(socket, stopped, params.searchId, 'search.results', { results: batch, done: false });
                   batch = [];
                 }
               }
@@ -440,11 +449,11 @@ export class SearchService {
 
       // Send remaining results if any
       if (batch.length > 0) {
-        this.notify(socket, stopped, 'search.results', { results: batch, done: false });
+        this.notify(socket, stopped, params.searchId, 'search.results', { results: batch, done: false });
       }
 
       // Send completion notification
-      this.notify(socket, stopped, 'search.results', { results: [], done: true, total: totalResults });
+      this.notify(socket, stopped, params.searchId, 'search.results', { results: [], done: true, total: totalResults });
 
       logSearchRead('findWithStream', params, deviceId, true, undefined, {
         matches: totalResults,
@@ -461,7 +470,7 @@ export class SearchService {
       });
 
       // Send error notification
-      this.notify(socket, stopped, 'search.error', { error: error.message });
+      this.notify(socket, stopped, params.searchId, 'search.error', { error: error.message });
 
       throw error;
     }
@@ -517,7 +526,7 @@ export class SearchService {
 
               // Send batch when we reach 20 results
               if (batch.length >= 20) {
-                this.notify(socket, stopped, 'search.results', { results: batch, done: false });
+                this.notify(socket, stopped, params.searchId, 'search.results', { results: batch, done: false });
                 batch = [];
               }
             }
@@ -532,11 +541,11 @@ export class SearchService {
 
       // Send final batch if any
       if (batch.length > 0) {
-        this.notify(socket, stopped, 'search.results', { results: batch, done: false });
+        this.notify(socket, stopped, params.searchId, 'search.results', { results: batch, done: false });
       }
 
       // Send completion notification
-      this.notify(socket, stopped, 'search.results', { results: [], done: true, total: totalResults });
+      this.notify(socket, stopped, params.searchId, 'search.results', { results: [], done: true, total: totalResults });
 
       logSearchRead('findWithStream', params, deviceId, true, null, {
         matches: totalResults,
@@ -551,7 +560,7 @@ export class SearchService {
         glob
       });
 
-      this.notify(socket, stopped, 'search.error', { error: error.message });
+      this.notify(socket, stopped, params.searchId, 'search.error', { error: error.message });
 
       throw error;
     }

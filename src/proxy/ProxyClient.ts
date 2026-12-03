@@ -999,6 +999,9 @@ export class ProxyClient {
       terminal: this.config.terminal.enabled,
       git: this.tools.git,
       fastSearch: this.tools.ripgrep,
+      // Search notifications carry the editor's search ID, and a new search
+      // stops the editor's previous one
+      searchIds: true,
       browserProxy: this.config.browserProxy?.enabled ?? true,
       // Advertise all supported agents, respecting the project's ACP switch.
       // Model list is fetched separately via the `acp.capabilities` RPC.

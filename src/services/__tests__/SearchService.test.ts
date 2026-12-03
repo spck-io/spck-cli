@@ -800,6 +800,46 @@ describe('SearchService - Search Functionality', () => {
       expect(sent.done()).toEqual([1]);
     });
 
+    it('tags every notification with the search ID the editor sent', async () => {
+      const sent: any[] = [];
+      mockSocket.emit.mockImplementation((_event: string, data: any) => sent.push(data));
+      vi.mocked(isRipgrepAvailable).mockResolvedValue(true);
+      vi.mocked(executeRipgrepStream)
+        .mockImplementationOnce(async (_cwd, _args, options) => {
+          for (let i = 0; i < 30; i++) options.onLine(match(`file${i}.txt`));
+          return { exitCode: 0 };
+        })
+        .mockRejectedValueOnce(new Error('rg failed'));
+      const ripgrepSearch = new SearchService(testRoot);
+
+      await ripgrepSearch.handle('findWithStream', { ...params, searchTerm: 'test', searchId: 'search-1' }, mockSocket);
+      await expect(ripgrepSearch.handle('findWithStream', { ...params, searchTerm: 'test', searchId: 'search-2' }, mockSocket)).rejects.toThrow('rg failed');
+      // Without ripgrep too
+      vi.mocked(isRipgrepAvailable).mockResolvedValue(false);
+      await new SearchService(testRoot).handle('findWithStream', { ...params, searchTerm: 'Nested', searchId: 'search-3' }, mockSocket);
+
+      expect(sent.map((n) => [n.method, n.params.searchId, n.params.done])).toEqual([
+        ['search.results', 'search-1', false],
+        ['search.results', 'search-1', false],
+        ['search.results', 'search-1', true],
+        ['search.error', 'search-2', undefined],
+        ['search.results', 'search-3', false],
+        ['search.results', 'search-3', true],
+      ]);
+    });
+
+    it('sends notifications as before to an editor that sends no search ID', async () => {
+      const sent: any[] = [];
+      mockSocket.emit.mockImplementation((_event: string, data: any) => sent.push(data));
+
+      await service.handle('findWithStream', { ...params, searchTerm: 'Nested' }, mockSocket);
+
+      expect(sent.map((n) => n.params)).toEqual([
+        { results: [expect.objectContaining({ path: 'subdir/nested.txt' })], done: false },
+        { results: [], done: true, total: 1 },
+      ]);
+    });
+
     it('leaves searches from other editors running', async () => {
       const otherSocket = { ...mockSocket, id: 'other-socket', data: { deviceId: 'other-device' }, emit: vi.fn() };
       const sentFirst = notifications(mockSocket);

@@ -162,6 +162,15 @@ describe('ProxyClient Security', () => {
     }));
   });
 
+  it('tells editors that search notifications carry their search ID', () => {
+    const client = new ProxyClient(defaultOptions as any);
+    const send = vi.spyOn(client as any, 'sendToClient').mockImplementation(() => {});
+    (client as any).sendProtocolInfo('connection-1');
+    expect(send).toHaveBeenCalledWith('connection-1', 'handshake', expect.objectContaining({
+      features: expect.objectContaining({ searchIds: true }),
+    }));
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(updateConfigFile).mockReset();
