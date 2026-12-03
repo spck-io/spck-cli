@@ -39,13 +39,15 @@ export async function isRipgrepAvailable(): Promise<boolean> {
 }
 
 /**
- * Execute ripgrep search (buffered - waits for completion)
+ * Execute ripgrep search (buffered - waits for completion). Aborting the
+ * signal stops ripgrep and rejects.
  */
 export async function executeRipgrep(
   path: string,
   args: string[],
   options?: {
     timeout?: number;
+    signal?: AbortSignal;
   }
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   const rgCommand = getRipgrepCommand();
@@ -72,6 +74,17 @@ export async function executeRipgrep(
       }, timeout);
     }
 
+    const signal = options?.signal;
+    const stop = () => {
+      if (killed) return;
+      killed = true;
+      if (timeoutId) clearTimeout(timeoutId);
+      proc.kill();
+      reject(new Error('Ripgrep stopped'));
+    };
+    if (signal?.aborted) stop();
+    signal?.addEventListener('abort', stop, { once: true });
+
     proc.stdout?.setEncoding('utf8').on('data', (data: string) => {
       stdout += data;
     });
@@ -82,6 +95,7 @@ export async function executeRipgrep(
 
     proc.on('error', (error) => {
       if (timeoutId) clearTimeout(timeoutId);
+      signal?.removeEventListener('abort', stop);
       if (!killed) {
         reject(error);
       }
@@ -89,6 +103,7 @@ export async function executeRipgrep(
 
     proc.on('close', (code) => {
       if (timeoutId) clearTimeout(timeoutId);
+      signal?.removeEventListener('abort', stop);
       if (!killed) {
         resolve({
           stdout,

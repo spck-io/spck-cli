@@ -694,6 +694,130 @@ describe('SearchService - Search Functionality', () => {
     });
   });
 
+  // Results carry no search ID, so the app waits for one search to end before
+  // starting the next. When it gives up on a slow one, the next must not get
+  // the old search's late results or its "done".
+  describe('a newer search from the same editor', () => {
+    const params = { glob: '', maxResults: 100, maxLength: 100, matchCase: false, useRegEx: false, onlyWholeWords: false };
+    const match = (file: string) => JSON.stringify({
+      type: 'match',
+      data: { path: { text: './' + file }, lines: { text: 'test\n' }, line_number: 1, absolute_offset: 0, submatches: [{ start: 0, end: 4 }] },
+    });
+
+    function notifications(socket: any) {
+      const sent: any[] = [];
+      socket.emit.mockImplementation((event: string, data: any) => { if (event === 'rpc') sent.push(data); });
+      return {
+        paths: () => sent.filter(n => n.method === 'search.results').flatMap(n => n.params.results.map((r: any) => r.path)),
+        done: () => sent.filter(n => n.params.done).map(n => n.params.total),
+        errors: () => sent.filter(n => n.method === 'search.error'),
+      };
+    }
+
+    afterEach(() => {
+      vi.mocked(isRipgrepAvailable).mockResolvedValue(false);
+    });
+
+    it('stops the previous ripgrep search, which sends nothing more', async () => {
+      vi.mocked(isRipgrepAvailable).mockResolvedValue(true);
+      let firstSignal: AbortSignal | undefined;
+      let finishFirst!: () => void;
+      vi.mocked(executeRipgrepStream)
+        // A long walk that finds its matches late, after the next search started
+        .mockImplementationOnce(async (_cwd, _args, options) => {
+          firstSignal = options.signal;
+          await new Promise<void>((resolve) => { finishFirst = resolve; });
+          for (let i = 0; i < 30; i++) options.onLine(match(`old${i}.txt`));
+          return { exitCode: 0 };
+        })
+        .mockImplementationOnce(async (_cwd, _args, options) => {
+          options.onLine(match('new.txt'));
+          return { exitCode: 0 };
+        });
+      const sent = notifications(mockSocket);
+      const ripgrepSearch = new SearchService(testRoot);
+
+      const first = ripgrepSearch.handle('findWithStream', { ...params, searchTerm: 'old' }, mockSocket);
+      await vi.waitFor(() => expect(firstSignal).toBeDefined());
+      await ripgrepSearch.handle('findWithStream', { ...params, searchTerm: 'new' }, mockSocket);
+      expect(firstSignal!.aborted).toBe(true);
+      finishFirst();
+      await first;
+
+      expect(sent.paths()).toEqual(['new.txt']);
+      expect(sent.done()).toEqual([1]);
+    });
+
+    it('stops the previous search while ripgrep lists the files a glob matches', async () => {
+      execFileSync('git', ['init', '--quiet', testRoot]);
+      vi.mocked(isRipgrepAvailable).mockResolvedValue(true);
+      let listing: AbortSignal | undefined;
+      vi.mocked(executeRipgrep).mockImplementationOnce((_cwd, _args, options) => new Promise((_resolve, reject) => {
+        listing = options?.signal;
+        listing?.addEventListener('abort', () => reject(new Error('Ripgrep stopped')));
+      }));
+      vi.mocked(executeRipgrepStream).mockImplementationOnce(async (_cwd, _args, options) => {
+        options.onLine(match('new.txt'));
+        return { exitCode: 0 };
+      });
+      const sent = notifications(mockSocket);
+      const ripgrepSearch = new SearchService(testRoot);
+
+      const first = ripgrepSearch.handle('findWithStream', { ...params, glob: '*.txt', searchTerm: 'old' }, mockSocket);
+      await vi.waitFor(() => expect(listing).toBeDefined());
+      await ripgrepSearch.handle('findWithStream', { ...params, searchTerm: 'new' }, mockSocket);
+
+      await expect(first).resolves.toBeUndefined();
+      expect(sent.errors()).toEqual([]);
+      expect(sent.paths()).toEqual(['new.txt']);
+      expect(sent.done()).toEqual([1]);
+    });
+
+    // Without ripgrep: the first search waits on Git's ignore check
+    function stallFirstIgnoreCheck(search: SearchService) {
+      const git = (search as any).gitService;
+      const check = git.bulkIsIgnored.bind(git);
+      const stalled = { started: false, release: () => {} };
+      vi.spyOn(git, 'bulkIsIgnored').mockImplementationOnce(async (...args: any[]) => {
+        stalled.started = true;
+        await new Promise<void>((resolve) => { stalled.release = resolve; });
+        return check(...args);
+      });
+      return stalled;
+    }
+
+    it('stops the previous search without ripgrep', async () => {
+      const sent = notifications(mockSocket);
+      const stalled = stallFirstIgnoreCheck(service);
+
+      const first = service.handle('findWithStream', { ...params, searchTerm: 'test' }, mockSocket);
+      await vi.waitFor(() => expect(stalled.started).toBe(true));
+      await service.handle('findWithStream', { ...params, searchTerm: 'Nested' }, mockSocket);
+      stalled.release();
+      await first;
+
+      expect(sent.paths()).toEqual(['subdir/nested.txt']);
+      expect(sent.done()).toEqual([1]);
+    });
+
+    it('leaves searches from other editors running', async () => {
+      const otherSocket = { ...mockSocket, id: 'other-socket', data: { deviceId: 'other-device' }, emit: vi.fn() };
+      const sentFirst = notifications(mockSocket);
+      const sentOther = notifications(otherSocket);
+      const stalled = stallFirstIgnoreCheck(service);
+
+      const first = service.handle('findWithStream', { ...params, searchTerm: 'Nested' }, mockSocket);
+      await vi.waitFor(() => expect(stalled.started).toBe(true));
+      await service.handle('findWithStream', { ...params, searchTerm: 'Hello' }, otherSocket);
+      stalled.release();
+      await first;
+
+      expect(sentFirst.paths()).toEqual(['subdir/nested.txt']);
+      expect(sentFirst.done()).toEqual([1]);
+      expect(sentOther.paths()).toEqual(['file1.txt']);
+    });
+  });
+
   describe('cleanup', () => {
     it('should cleanup without errors', () => {
       expect(() => service.cleanup()).not.toThrow();

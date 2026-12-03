@@ -52,6 +52,10 @@ export class SearchService {
   private ripgrepAvailable: boolean | null = null;
   private ripgrepForceDisabled: boolean = false;
   private gitService: GitService;
+  // Each editor's running search. Results carry no search ID, so once an
+  // editor starts another search, the one before must go quiet: its late
+  // results would land in the new search's list, and its "done" end it.
+  private runningSearches = new WeakMap<object, AbortController>();
 
   constructor(
     private rootPath: string = process.cwd(),
@@ -264,19 +268,35 @@ export class SearchService {
   /**
    * Stream search results using ripgrep with glob patterns
    * Falls back to Node.js implementation if ripgrep is not available
-   * Sends results in batches of 50 via RPC notifications
+   * Sends results in batches via RPC notifications. A new search from the
+   * same editor stops this one, which then sends nothing more.
    */
   private async findWithStream(params: StreamSearchParams, socket: AuthenticatedSocket): Promise<void> {
+    this.runningSearches.get(socket)?.abort();
+    const search = new AbortController();
+    this.runningSearches.set(socket, search);
+    try {
+      // Check ripgrep availability
+      await this.checkRipgrepAvailability();
+
+      if (!this.ripgrepAvailable) {
+        // Fall back to Node.js implementation
+        return await this.findWithStreamNode(params, socket, search.signal);
+      }
+      return await this.findWithStreamRipgrep(params, socket, search.signal);
+    } finally {
+      if (this.runningSearches.get(socket) === search) this.runningSearches.delete(socket);
+    }
+  }
+
+  /** Send a search notification, unless a newer search from the editor stopped this one */
+  private notify(socket: AuthenticatedSocket, stopped: AbortSignal, method: 'search.results' | 'search.error', params: any): void {
+    if (!stopped.aborted) socket.emit('rpc', { jsonrpc: '2.0', method, params });
+  }
+
+  private async findWithStreamRipgrep(params: StreamSearchParams, socket: AuthenticatedSocket, stopped: AbortSignal): Promise<void> {
     const { glob, maxLength, maxResults, searchTerm, matchCase, useRegEx, onlyWholeWords, respectGitignore = true } = params;
     const deviceId = socket.data.deviceId;
-
-    // Check ripgrep availability
-    await this.checkRipgrepAvailability();
-
-    if (!this.ripgrepAvailable) {
-      // Fall back to Node.js implementation
-      return await this.findWithStreamNode(params, socket);
-    }
 
     // Build ripgrep arguments
     const args: string[] = [
@@ -323,10 +343,11 @@ export class SearchService {
       // Ripgrep's include glob can override an ignore rule on a file. Check those
       // candidates in a batch before adding any matches to the result limit.
       if (glob && respectGitignore && await this.gitService.isGitRepo(searchRoot).catch(() => false)) {
-        const { stdout } = await executeRipgrep(searchRoot, ['--files', '--null', '--glob', glob], { timeout: 300000 });
+        const { stdout } = await executeRipgrep(searchRoot, ['--files', '--null', '--glob', glob], { timeout: 300000, signal: stopped });
         const candidates = stdout.split('\0').filter(Boolean).map(file => toRelativePosixPath(searchRoot, path.resolve(searchRoot, file)));
         ignoredPaths = await this.getIgnoredPaths(candidates);
       }
+      if (stopped.aborted) return;
 
       // Stops ripgrep once the results are in, rather than after it has
       // walked the whole tree
@@ -335,7 +356,7 @@ export class SearchService {
       // Execute ripgrep with streaming - process results as they arrive
       await executeRipgrepStream(searchRoot, args, {
         timeout: 300000, // 5 minute timeout for large searches
-        signal: enough.signal,
+        signal: AbortSignal.any([enough.signal, stopped]),
         onLine: (line: string) => {
           if (totalResults >= maxResults) return;
 
@@ -405,14 +426,7 @@ export class SearchService {
                 if (totalResults >= maxResults) enough.abort();
 
                 if (batch.length >= 25) {
-                  socket.emit('rpc', {
-                    jsonrpc: '2.0',
-                    method: 'search.results',
-                    params: {
-                      results: batch,
-                      done: false
-                    }
-                  });
+                  this.notify(socket, stopped, 'search.results', { results: batch, done: false });
                   batch = [];
                 }
               }
@@ -422,29 +436,15 @@ export class SearchService {
           }
         }
       });
+      if (stopped.aborted) return;
 
       // Send remaining results if any
       if (batch.length > 0) {
-        socket.emit('rpc', {
-          jsonrpc: '2.0',
-          method: 'search.results',
-          params: {
-            results: batch,
-            done: false
-          }
-        });
+        this.notify(socket, stopped, 'search.results', { results: batch, done: false });
       }
 
       // Send completion notification
-      socket.emit('rpc', {
-        jsonrpc: '2.0',
-        method: 'search.results',
-        params: {
-          results: [],
-          done: true,
-          total: totalResults
-        }
-      });
+      this.notify(socket, stopped, 'search.results', { results: [], done: true, total: totalResults });
 
       logSearchRead('findWithStream', params, deviceId, true, undefined, {
         matches: totalResults,
@@ -452,19 +452,16 @@ export class SearchService {
         glob
       });
     } catch (error: any) {
+      // Stopping the pre-pass for a newer search isn't a failure
+      if (stopped.aborted) return;
+
       logSearchRead('findWithStream', params, deviceId, false, error, {
         method: 'ripgrep-stream',
         glob
       });
 
       // Send error notification
-      socket.emit('rpc', {
-        jsonrpc: '2.0',
-        method: 'search.error',
-        params: {
-          error: error.message
-        }
-      });
+      this.notify(socket, stopped, 'search.error', { error: error.message });
 
       throw error;
     }
@@ -474,22 +471,22 @@ export class SearchService {
    * Stream search results using Node.js implementation
    * Used as fallback when ripgrep is not available
    */
-  private async findWithStreamNode(params: StreamSearchParams, socket: AuthenticatedSocket): Promise<void> {
+  private async findWithStreamNode(params: StreamSearchParams, socket: AuthenticatedSocket, stopped: AbortSignal): Promise<void> {
     const { glob, maxResults, searchTerm, matchCase, useRegEx, onlyWholeWords, respectGitignore = true } = params;
     const deviceId = socket.data.deviceId;
 
     try {
       // Get all files in the directory
-      const files = await this.getAllFiles(this.rootPath, glob);
+      const files = await this.getAllFiles(this.rootPath, glob, stopped);
       const paths = files.map(file => toRelativePosixPath(this.rootPath, file));
-      const ignoredPaths = respectGitignore ? await this.getIgnoredPaths(paths) : new Set<string>();
+      const ignoredPaths = respectGitignore && !stopped.aborted ? await this.getIgnoredPaths(paths) : new Set<string>();
 
       let batch: SearchResult[] = [];
       let totalResults = 0;
 
       // Search through each file
       for (const [i, file] of files.entries()) {
-        if (totalResults >= maxResults) break;
+        if (totalResults >= maxResults || stopped.aborted) break;
         const relativePath = paths[i];
         if (ignoredPaths.has(relativePath)) continue;
 
@@ -520,11 +517,7 @@ export class SearchService {
 
               // Send batch when we reach 20 results
               if (batch.length >= 20) {
-                socket.emit('rpc', {
-                  jsonrpc: '2.0',
-                  method: 'search.results',
-                  params: { results: batch, done: false }
-                });
+                this.notify(socket, stopped, 'search.results', { results: batch, done: false });
                 batch = [];
               }
             }
@@ -535,21 +528,15 @@ export class SearchService {
         }
       }
 
+      if (stopped.aborted) return;
+
       // Send final batch if any
       if (batch.length > 0) {
-        socket.emit('rpc', {
-          jsonrpc: '2.0',
-          method: 'search.results',
-          params: { results: batch, done: false }
-        });
+        this.notify(socket, stopped, 'search.results', { results: batch, done: false });
       }
 
       // Send completion notification
-      socket.emit('rpc', {
-        jsonrpc: '2.0',
-        method: 'search.results',
-        params: { results: [], done: true, total: totalResults }
-      });
+      this.notify(socket, stopped, 'search.results', { results: [], done: true, total: totalResults });
 
       logSearchRead('findWithStream', params, deviceId, true, null, {
         matches: totalResults,
@@ -557,18 +544,14 @@ export class SearchService {
         glob
       });
     } catch (error: any) {
+      if (stopped.aborted) return;
+
       logSearchRead('findWithStream', params, deviceId, false, error, {
         method: 'node-stream',
         glob
       });
 
-      socket.emit('rpc', {
-        jsonrpc: '2.0',
-        method: 'search.error',
-        params: {
-          error: error.message
-        }
-      });
+      this.notify(socket, stopped, 'search.error', { error: error.message });
 
       throw error;
     }
@@ -584,11 +567,12 @@ export class SearchService {
   /**
    * Get all files in a directory matching optional glob pattern
    */
-  private async getAllFiles(dir: string, globPattern?: string): Promise<string[]> {
+  private async getAllFiles(dir: string, globPattern?: string, stopped?: AbortSignal): Promise<string[]> {
     const files: string[] = [];
     const ignoreSet = new Set(['.git', '.spck-editor', '.DS_Store', 'node_modules', 'dist', 'build']);
 
     const walk = async (currentDir: string): Promise<void> => {
+      if (stopped?.aborted) return;
       let entries: fs.Dirent[];
       try {
         entries = await fs.promises.readdir(currentDir, { withFileTypes: true });
