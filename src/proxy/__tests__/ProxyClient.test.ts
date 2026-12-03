@@ -1217,21 +1217,21 @@ describe('ProxyClient Security', () => {
     }
 
     async function startRead() {
-      await setupClient();
+      const client = await setupClient();
       await connectEditor('conn-1');
       mockSocket.emit.mockClear();
       const reading = triggerEvent('client_message', { connectionId: 'conn-1', data: createSignedRPCMessage(TEST_SECRET, 'fs.readFile', { path: '/big.mp4', encoding: 'binary' }, 9) });
-      // Up to 4 MB is handed over before the stream waits: 6 chunks of 750 kB
-      await vi.waitFor(() => expect(sentChunks()).toHaveLength(6));
+      // Up to 1 MB is handed over before the stream waits: 2 chunks of 750 kB
+      await vi.waitFor(() => expect(sentChunks()).toHaveLength(2));
       await new Promise((resolve) => setTimeout(resolve, 50));
       // Wrapped, or awaiting startRead() would wait for the whole stream
-      return { reading };
+      return { reading, client };
     }
 
     it('waits while the relay socket is behind, then sends the rest in the same frames as before', async () => {
       const { reading } = await startRead();
-      expect(sentChunks()).toHaveLength(6);
-      expect(file.read).toBe(6);
+      expect(sentChunks()).toHaveLength(2);
+      expect(file.read).toBe(2);
 
       // The socket catches up
       relayWs.bufferedAmount = 0;
@@ -1251,7 +1251,7 @@ describe('ProxyClient Security', () => {
     it('counts packets Socket.IO has not yet handed to the WebSocket', async () => {
       relayWs.bufferedAmount = 0;
       mockSocket.emit.mockImplementation(() => {});
-      mockSocket.io.engine.writeBuffer = [{ type: 'message', data: Buffer.alloc(4 * 1024 * 1024) }];
+      mockSocket.io.engine.writeBuffer = [{ type: 'message', data: Buffer.alloc(1024 * 1024) }];
       await setupClient();
       await connectEditor('conn-1');
       mockSocket.emit.mockClear();
@@ -1271,20 +1271,21 @@ describe('ProxyClient Security', () => {
       await triggerEvent('client_disconnected', { connectionId: 'conn-1' });
       await reading;
 
-      expect(sentChunks()).toHaveLength(6);
-      expect(file.read).toBeLessThanOrEqual(7);
+      expect(sentChunks()).toHaveLength(2);
+      expect(file.read).toBeLessThanOrEqual(3);
       expect(file.closed).toBe(true);
     });
 
     it('stops reading the file when the relay drops, instead of queueing the rest', async () => {
-      const { reading } = await startRead();
+      const { reading, client } = await startRead();
       mockSocket.connected = false;
       await triggerEvent('disconnect', 'transport close');
       await reading;
 
-      expect(sentChunks()).toHaveLength(6);
-      expect(file.read).toBeLessThanOrEqual(7);
+      expect(sentChunks()).toHaveLength(2);
+      expect(file.read).toBeLessThanOrEqual(3);
       expect(file.closed).toBe(true);
+      client.forceCleanup();
     });
   });
 });

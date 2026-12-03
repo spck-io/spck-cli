@@ -1720,6 +1720,58 @@ describe('GitService', () => {
     });
   });
 
+  // Git reads [ ], * and ? in a path as a pattern, even after "--". Next.js
+  // routes like app/[id]/page.tsx must stage, unstage and remove only themselves.
+  describe('File names that look like patterns', () => {
+    const routeFiles = ['app/[id]/page.tsx', 'app/i/page.tsx', 'app/d/page.tsx', 'pages/[...slug].tsx', 'pages/s.tsx'];
+
+    beforeEach(async () => {
+      await execGit(['init'], repoPath);
+      await execGit(['config', 'user.email', 'test@example.com'], repoPath);
+      await execGit(['config', 'user.name', 'Test User'], repoPath);
+      for (const file of routeFiles) {
+        await fs.mkdir(path.join(repoPath, path.dirname(file)), { recursive: true });
+        await fs.writeFile(path.join(repoPath, file), file);
+      }
+    });
+
+    const staged = async () => (await execGit(['diff', '--cached', '--name-only'], repoPath)).trim().split('\n').filter(Boolean).sort();
+
+    it('stages only the named files', async () => {
+      await service.handle('add', { dir: '/repo', filepaths: ['app/[id]/page.tsx', 'pages/[...slug].tsx'] }, mockSocket);
+
+      expect(await staged()).toEqual(['app/[id]/page.tsx', 'pages/[...slug].tsx']);
+    });
+
+    it('still stages everything in a named folder', async () => {
+      await service.handle('add', { dir: '/repo', filepaths: ['app'] }, mockSocket);
+
+      expect(await staged()).toEqual(['app/[id]/page.tsx', 'app/d/page.tsx', 'app/i/page.tsx']);
+    });
+
+    it('unstages only the named files', async () => {
+      await fs.writeFile(path.join(repoPath, 'README.md'), 'readme');
+      await execGit(['add', 'README.md'], repoPath);
+      await execGit(['commit', '-m', 'Initial'], repoPath);
+      await execGit(['add', '-A'], repoPath);
+
+      await service.handle('resetIndex', { dir: '/repo', filepaths: ['app/[id]/page.tsx'] }, mockSocket);
+      await service.handle('resetIndex', { dir: '/repo', filepath: 'pages/[...slug].tsx' }, mockSocket);
+
+      expect(await staged()).toEqual(['app/d/page.tsx', 'app/i/page.tsx', 'pages/s.tsx']);
+    });
+
+    it('removes only the named files from the index', async () => {
+      await execGit(['add', '-A'], repoPath);
+      await execGit(['commit', '-m', 'Initial'], repoPath);
+
+      await service.handle('remove', { dir: '/repo', filepaths: ['app/[id]/page.tsx', 'pages/[...slug].tsx'] }, mockSocket);
+
+      const tracked = (await execGit(['ls-files'], repoPath)).trim().split('\n').sort();
+      expect(tracked).toEqual(['app/d/page.tsx', 'app/i/page.tsx', 'pages/s.tsx']);
+    });
+  });
+
   describe('Command Injection Prevention', () => {
     beforeEach(async () => {
       await execGit(['init'], repoPath);

@@ -367,7 +367,10 @@ export class GitService {
 
   /**
    * Sanitize filename to prevent command injection
-   * Rejects filenames that could be interpreted as git flags or contain control characters
+   * Rejects filenames that could be interpreted as git flags or contain control characters.
+   * Commands given these names run with --literal-pathspecs, so "[id]", "*" and
+   * "?" in a name match only that file, not a pattern ("app/[id]/page.tsx"
+   * would otherwise also match "app/i/page.tsx").
    */
   private sanitizeFilename(filename: string): string {
     // Reject filenames starting with dash (potential git flag injection)
@@ -921,7 +924,7 @@ export class GitService {
 
     // Use -- separator to prevent filenames being interpreted as flags (command injection prevention)
     for (const batch of batchPaths(sanitizedPaths)) {
-      await this.execGit(['add', '--', ...batch], { cwd: dir });
+      await this.execGit(['--literal-pathspecs', 'add', '--', ...batch], { cwd: dir });
     }
 
     // Send change notification
@@ -948,7 +951,7 @@ export class GitService {
 
     // Use -- separator to prevent filenames being interpreted as flags (command injection prevention)
     for (const batch of batchPaths(sanitizedPaths)) {
-      await this.execGit(['rm', '--cached', '--', ...batch], { cwd: dir });
+      await this.execGit(['--literal-pathspecs', 'rm', '--cached', '--', ...batch], { cwd: dir });
     }
 
     // Send change notification
@@ -978,12 +981,12 @@ export class GitService {
       const sanitizedPaths = params.filepaths.map((p: string) => this.sanitizeFilename(p));
 
       for (const batch of batchPaths(sanitizedPaths)) {
-        await this.execGit(['reset', ref, '--', ...batch], { cwd: dir });
+        await this.execGit(['--literal-pathspecs', 'reset', ref, '--', ...batch], { cwd: dir });
       }
     } else if (params.filepath) {
       // Reset single file (backward compatibility)
       const sanitizedPath = this.sanitizeFilename(params.filepath);
-      await this.execGit(['reset', ref, '--', sanitizedPath], { cwd: dir });
+      await this.execGit(['--literal-pathspecs', 'reset', ref, '--', sanitizedPath], { cwd: dir });
     } else {
       return { success: true };
     }

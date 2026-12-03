@@ -54,9 +54,11 @@ const KILL_TIMEOUT = 5000; // 5 seconds
 const SECRET_LENGTH = 44; // ~262 bits of entropy
 const ALPHANUMERIC = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
 // A binary stream over the relay waits while this much is still waiting to
-// go out on the relay socket, as Fast Lane does, so a large file isn't
-// queued in memory all at once.
-const RELAY_HIGH_WATER = 4 * 1024 * 1024;
+// go out on the relay socket, so a large file isn't queued in memory all at
+// once. Everything else sent to the editor waits behind it, terminal output
+// and Socket.IO's ping replies included, so it stays small: 1 MB still lets
+// 100 MB/s through at one check every RELAY_DRAIN_POLL_MS.
+const RELAY_HIGH_WATER = 1024 * 1024;
 const RELAY_DRAIN_POLL_MS = 10;
 
 // Alphanumeric only, so the secret survives double-click selection and copy/paste.
