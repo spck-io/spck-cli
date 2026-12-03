@@ -1743,6 +1743,34 @@ describe('GitService', () => {
         });
       });
 
+      it('should reject filenames starting with a colon, which git reads as pathspec magic', async () => {
+        await fs.writeFile(path.join(repoPath, 'a.txt'), 'content');
+        await fs.writeFile(path.join(repoPath, 'b.txt'), 'content');
+
+        for (const pathspec of [':/', ':(exclude)a.txt', ':!a.txt']) {
+          await expect(
+            service.handle('add', { dir: '/repo', filepaths: [pathspec] }, mockSocket)
+          ).rejects.toMatchObject({
+            code: ErrorCode.INVALID_PATH,
+            message: expect.stringContaining('cannot start with colon'),
+          });
+        }
+        // Nothing was staged
+        const stdout = await execGit(['diff', '--cached', '--name-only'], repoPath);
+        expect(stdout.trim()).toBe('');
+      });
+
+      it('should accept filenames with a colon after the start', async () => {
+        await fs.mkdir(path.join(repoPath, 'src'));
+        await fs.writeFile(path.join(repoPath, 'src', ':x.txt'), 'content');
+
+        const result = await service.handle('add', { dir: '/repo', filepaths: ['src/:x.txt'] }, mockSocket);
+
+        expect(result.success).toBe(true);
+        const stdout = await execGit(['diff', '--cached', '--name-only'], repoPath);
+        expect(stdout.trim()).toBe('src/:x.txt');
+      });
+
       it('should reject filenames with control characters', async () => {
         await expect(
           service.handle(
@@ -1831,6 +1859,18 @@ describe('GitService', () => {
         });
       });
 
+      it('should reject filenames starting with a colon', async () => {
+        await expect(
+          service.handle('remove', { dir: '/repo', filepaths: [':/'] }, mockSocket)
+        ).rejects.toMatchObject({
+          code: ErrorCode.INVALID_PATH,
+          message: expect.stringContaining('cannot start with colon'),
+        });
+        // file.txt is still tracked
+        const stdout = await execGit(['ls-files'], repoPath);
+        expect(stdout.trim()).toBe('file.txt');
+      });
+
       it('should reject filenames with carriage returns', async () => {
         await expect(
           service.handle(
@@ -1863,6 +1903,17 @@ describe('GitService', () => {
           code: ErrorCode.INVALID_PATH,
           message: expect.stringContaining('cannot start with dash'),
         });
+      });
+
+      it('should reject filepaths starting with a colon', async () => {
+        for (const params of [{ filepath: ':/' }, { filepaths: [':(exclude)file.txt'] }]) {
+          await expect(
+            service.handle('resetIndex', { dir: '/repo', ...params }, mockSocket)
+          ).rejects.toMatchObject({
+            code: ErrorCode.INVALID_PATH,
+            message: expect.stringContaining('cannot start with colon'),
+          });
+        }
       });
 
       it('should reject filepaths array with dash-prefixed filename', async () => {

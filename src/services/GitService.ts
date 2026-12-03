@@ -378,6 +378,15 @@ export class GitService {
       );
     }
 
+    // Reject a leading colon: git reads it as pathspec magic even after "--"
+    // (":/" means the whole repository, ":(exclude)x" everything but x)
+    if (filename.startsWith(':')) {
+      throw createRPCError(
+        ErrorCode.INVALID_PATH,
+        'Invalid filename: cannot start with colon (git pathspec magic)'
+      );
+    }
+
     // Reject newlines (could break git command parsing) - check before general control chars
     if (filename.includes('\n') || filename.includes('\r')) {
       throw createRPCError(

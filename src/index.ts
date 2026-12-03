@@ -5,6 +5,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { createRequire } from 'module';
 import yargs from 'yargs';
 import { hideBin } from 'yargs/helpers';
 import jwt from 'jsonwebtoken';
@@ -36,6 +37,11 @@ import { WakeLock } from './dashboard/WakeLock.js';
 import { AMBIGUOUS_WIDTH_CHARS } from './dashboard/screen.js';
 import { isClassicWindowsConsole, measureConsoleWidths } from './utils/windows-console.js';
 import { skipCurrentDirectoryInProgramSearch } from './utils/program-lookup.js';
+
+// The CLI's own version. yargs' .version() with no argument reads the
+// package.json nearest the working folder, so an installed CLI printed that
+// project's version, or "unknown" outside a project.
+const { version: CLI_VERSION } = createRequire(import.meta.url)('../package.json') as { version: string };
 
 let proxyClient: ProxyClient | null = null;
 let dashboard: Dashboard | null = null;
@@ -685,7 +691,7 @@ export async function main(): Promise<void> {
     })
     .help()
     .alias('help', 'h')
-    .version()
+    .version(CLI_VERSION)
     .alias('version', 'v')
     .strict()
     .fail((msg, err, _yargs) => {

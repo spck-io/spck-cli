@@ -16,7 +16,7 @@ You need [Node.js](https://nodejs.org) 22.22.2+ or 24.15+, and the Spck Editor a
 
 2. Sign in and answer the setup questions. This only happens the first time. The CLI then shows a QR code.
 
-3. In Spck Editor, go to **Projects → New Project → Link Remote Server**, tap the QR code icon, and scan the code.
+3. In Spck Editor, go to **Projects → New Project → Remote Server**, tap the QR code icon, and scan the code.
 
 Your project is now open in the app. To enter the connection details by hand instead, use the Client ID, Secret and relay server shown in the terminal.
 
