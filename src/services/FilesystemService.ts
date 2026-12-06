@@ -8,7 +8,7 @@ import * as path from 'path';
 import * as crypto from 'crypto';
 import { applyDelta } from 'fossil-delta';
 import writeFileAtomic from 'write-file-atomic';
-import { AuthenticatedSocket, ErrorCode, createRPCError, linkOutsideRootError } from '../types.js';
+import { AuthenticatedSocket, ErrorCode, JSONRPCError, createRPCError, linkOutsideRootError } from '../types.js';
 import { parseFileSize } from '../config/config.js';
 import { logFsRead, logFsWrite } from '../utils/logger.js';
 import { hasParentSegment, isPathInside, linksStayInside, toRelativeClientPath, toRelativePosixPath } from '../utils/paths.js';
@@ -48,7 +48,8 @@ export class FilesystemService {
 
     try {
       // Validate and sandbox path
-      const safePath = !params.path ? undefined
+      const safePath = FilesystemService.ACTS_ON_ENTRY.has(method) ? await this.validateEntryPath(params.path ?? '')
+        : !params.path ? undefined
         : FilesystemService.READS_WITH_URL_SUFFIX.has(method) ? await this.validateReadPath(params.path)
         : await this.validatePath(params.path);
 
@@ -121,7 +122,7 @@ export class FilesystemService {
           logFsRead(method, params, deviceId, true, undefined, { isFile: result.isFile, isDirectory: result.isDirectory });
           return result;
         case 'mv':
-          result = await this.mv(await this.validatePath(params.src), await this.validateNewName(params.target), params.opts);
+          result = await this.mv(await this.validateEntryPath(params.src), await this.validateEntryPath(params.target), params.opts);
           logFsWrite(method, params, deviceId, true, undefined, { type: result });
           return result;
         case 'copy':
@@ -216,17 +217,57 @@ export class FilesystemService {
   }
 
   /**
-   * Validate a path to rename something to, in the case the editor asked for.
-   * validatePath returns an existing name's case on disk, and where names
-   * ignore case (Windows, macOS) a case-only rename's target is its source.
+   * Deleting and renaming act on a name in its folder, not on what the name
+   * leads to: a link is removed or renamed as a link, and its target is left
+   * alone wherever it is. These never take the root, which has no name here.
    */
-  private async validateNewName(userPath: string): Promise<string> {
-    const safePath = await this.validatePath(userPath);
-    const requested = toRelativeClientPath(userPath);
-    const onDisk = toRelativePosixPath(await this.getRealRootPath(), safePath);
-    // Anything but case differing means a link was followed
-    if (requested === onDisk || requested.toLowerCase() !== onDisk.toLowerCase()) return safePath;
-    return path.join(path.dirname(safePath), path.posix.basename(requested));
+  private static readonly ACTS_ON_ENTRY = new Set(['remove', 'rmdir']);
+
+  /**
+   * Validate a path for an operation on the name itself (delete, rename, and
+   * the name to rename to). The folders leading to it are resolved and
+   * sandboxed like any path, and the last name is kept as the editor gave
+   * it, so a link stays the link and a case-only rename keeps its new case.
+   */
+  private async validateEntryPath(userPath: string): Promise<string> {
+    const relative = toRelativeClientPath(userPath);
+    if (hasParentSegment(relative)) {
+      throw createRPCError(ErrorCode.INVALID_PATH, 'Invalid path: directory traversal not allowed');
+    }
+
+    const absolute = path.resolve(this.rootPath, relative);
+    if (!isPathInside(this.resolvedRootPath, absolute)) {
+      throw createRPCError(ErrorCode.INVALID_PATH, 'Access denied: path outside root directory');
+    }
+    // "/", "", "." and "/.." all name the root
+    if (isPathInside(absolute, this.resolvedRootPath)) throw FilesystemService.rootError();
+
+    const parent = toRelativePosixPath(this.resolvedRootPath, path.dirname(absolute));
+    const entry = path.join(await this.validatePath(parent || '/'), path.basename(absolute));
+
+    // A name the host reads as the root or a folder above it after all
+    // (Windows drops trailing dots and spaces). A link there is only a link
+    const stats = await fs.lstat(entry).catch(() => null);
+    if (stats && !stats.isSymbolicLink()) {
+      const real = await fs.realpath(entry).catch(() => null);
+      if (real !== null && isPathInside(real, await this.getRealRootPath())) throw FilesystemService.rootError();
+    }
+    return entry;
+  }
+
+  private static rootError(): JSONRPCError {
+    return createRPCError(ErrorCode.INVALID_PATH, 'Access denied: the root directory cannot be removed, moved or replaced');
+  }
+
+  /** Remove a file or a link. A link to a folder is a folder entry on Windows */
+  private async unlinkEntry(entryPath: string): Promise<void> {
+    try {
+      await fs.unlink(entryPath);
+    } catch (error: any) {
+      if (error.code !== 'EPERM' && error.code !== 'EISDIR') throw error;
+      // Never recursive: this takes a link or an empty folder, nothing else
+      await fs.rmdir(entryPath).catch(() => { throw error; });
+    }
   }
 
   /** Whether two paths that differ only in case name the same file */
@@ -703,11 +744,12 @@ export class FilesystemService {
    */
   private async remove(safePath: string): Promise<{ success: boolean }> {
     try {
-      const stats = await fs.stat(safePath);
+      // The entry itself: a link is removed as a link, whatever it points to
+      const stats = await fs.lstat(safePath);
       if (stats.isDirectory()) {
         await fs.rm(safePath, { recursive: true, force: true });
       } else {
-        await fs.unlink(safePath);
+        await this.unlinkEntry(safePath);
       }
       return { success: true };
     } catch (error: any) {
@@ -959,8 +1001,9 @@ export class FilesystemService {
    */
   private async mv(srcPath: string, targetPath: string, opts: any = {}): Promise<string> {
     try {
-      // Check source type before moving
-      const srcStats = await fs.stat(srcPath);
+      // Check source type before moving. A link has the type of what it
+      // points to, as in listings; one that leads nowhere is still there to move
+      const srcStats = await fs.stat(srcPath).catch(() => fs.lstat(srcPath));
       const type = srcStats.isDirectory() ? 'folder' : 'file';
 
       // Ensure target directory exists
@@ -977,7 +1020,8 @@ export class FilesystemService {
       // Check if target exists, unless that is the source in another case
       if (!opts.overwrite && !(await this.isSameFile(srcPath, targetPath))) {
         try {
-          await fs.access(targetPath);
+          // The name itself, so a dangling link counts as taken
+          await fs.lstat(targetPath);
           throw createRPCError(
             ErrorCode.INVALID_PATH,
             'Target already exists and overwrite is false'
@@ -1074,7 +1118,12 @@ export class FilesystemService {
    */
   private async rmdir(safePath: string): Promise<{ success: boolean }> {
     try {
-      await fs.rmdir(safePath);
+      // A link to a folder is removed as a link; its folder stays
+      if ((await fs.lstat(safePath)).isSymbolicLink()) {
+        await this.unlinkEntry(safePath);
+      } else {
+        await fs.rmdir(safePath);
+      }
       return { success: true };
     } catch (error: any) {
       if (error.code === 'ENOENT') {

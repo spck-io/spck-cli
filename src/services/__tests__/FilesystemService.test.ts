@@ -333,6 +333,20 @@ describe('FilesystemService', () => {
       expect(found).toEqual([0, 1]);
     });
 
+    it('removes, renames and trashes the link itself, and leaves what it points to', async () => {
+      expect(await service.handle('mv', { src: '/link', target: '/renamed' }, mockSocket)).toBe('folder');
+      expect((await fs.lstat(path.join(testRoot, 'renamed'))).isSymbolicLink()).toBe(true);
+      await expect(fs.lstat(path.join(testRoot, 'link'))).rejects.toMatchObject({ code: 'ENOENT' });
+
+      await service.handle('mv', { src: '/renamed', target: '/.spck-editor/.trash/renamed~1', opts: { deletion: true } }, mockSocket);
+      expect((await fs.lstat(path.join(testRoot, '.spck-editor', '.trash', 'renamed~1'))).isSymbolicLink()).toBe(true);
+
+      await service.handle('remove', { path: '/.spck-editor/.trash/renamed~1' }, mockSocket);
+      await expect(fs.lstat(path.join(testRoot, '.spck-editor', '.trash', 'renamed~1'))).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await fs.readdir(outside)).toEqual(['secret.txt']);
+      expect(await fs.readFile(path.join(outside, 'secret.txt'), 'utf8')).toBe('secret');
+    });
+
     it('refuses to copy a folder holding the link', async () => {
       await fs.mkdir(path.join(testRoot, 'folder'));
       await fs.symlink(outside, path.join(testRoot, 'folder', 'link'), 'junction');
@@ -386,6 +400,207 @@ describe('FilesystemService', () => {
         await expect(fs.lstat(path.join(testRoot, 'link'))).rejects.toMatchObject({ code: 'ENOENT' });
         expect(await fs.readdir(outside)).toEqual(['secret.txt']);
       });
+    });
+  });
+
+  // Deleting and renaming act on the name in its folder. A link to a folder
+  // is a junction on Windows, which needs no admin rights; links to files do
+  describe('Deleting and renaming links', () => {
+    let shared: string;
+    let link: string;
+
+    beforeEach(async () => {
+      shared = path.join(testRoot, 'packages', 'shared');
+      link = path.join(testRoot, 'node_modules', '@org', 'shared');
+      await fs.mkdir(shared, { recursive: true });
+      await fs.writeFile(path.join(shared, 'index.js'), 'export const x = 1\n');
+      await fs.mkdir(path.dirname(link), { recursive: true });
+      await fs.symlink(shared, link, 'junction');
+      await fs.writeFile(path.join(testRoot, 'real.txt'), 'real');
+    });
+
+    const isLink = async (target: string) => (await fs.lstat(target)).isSymbolicLink();
+    const sharedIsWhole = async () => {
+      expect(await fs.readFile(path.join(shared, 'index.js'), 'utf8')).toBe('export const x = 1\n');
+    };
+
+    it('removes a link to a folder and leaves the folder', async () => {
+      expect(await service.handle('remove', { path: '/node_modules/@org/shared' }, mockSocket)).toEqual({ success: true });
+
+      await expect(fs.lstat(link)).rejects.toMatchObject({ code: 'ENOENT' });
+      await sharedIsWhole();
+    });
+
+    it('removes a link to a folder with rmdir and leaves the folder, empty or not', async () => {
+      await fs.mkdir(path.join(testRoot, 'empty'));
+      await fs.symlink(path.join(testRoot, 'empty'), path.join(testRoot, 'empty-link'), 'junction');
+
+      await service.handle('rmdir', { path: '/empty-link' }, mockSocket);
+      await service.handle('rmdir', { path: '/node_modules/@org/shared' }, mockSocket);
+
+      await expect(fs.lstat(path.join(testRoot, 'empty-link'))).rejects.toMatchObject({ code: 'ENOENT' });
+      await expect(fs.lstat(link)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect((await fs.stat(path.join(testRoot, 'empty'))).isDirectory()).toBe(true);
+      await sharedIsWhole();
+    });
+
+    it('moves the link to the trash and back, not the folder', async () => {
+      const trashed = '/.spck-editor/.trash/node_modules/@org/shared~1';
+      const moved = await service.handle('mv', {
+        src: '/node_modules/@org/shared', target: trashed, opts: { deletion: true },
+      }, mockSocket);
+
+      expect(moved).toBe('folder');
+      await expect(fs.lstat(link)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await isLink(path.join(testRoot, trashed))).toBe(true);
+      await sharedIsWhole();
+
+      await service.handle('mv', { src: trashed, target: '/node_modules/@org/shared' }, mockSocket);
+      expect(await isLink(link)).toBe(true);
+      expect((await service.handle('readFile', { path: '/node_modules/@org/shared/index.js' }, mockSocket)).contents)
+        .toBe('export const x = 1\n');
+    });
+
+    it('renames a link to a folder', async () => {
+      await service.handle('mv', { src: '/node_modules/@org/shared', target: '/node_modules/@org/common' }, mockSocket);
+
+      await expect(fs.lstat(link)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await isLink(path.join(testRoot, 'node_modules', '@org', 'common'))).toBe(true);
+      await sharedIsWhole();
+    });
+
+    it('removes and renames a link whose folder is gone', async () => {
+      const gone = path.join(testRoot, 'gone');
+      await fs.mkdir(gone);
+      await fs.symlink(gone, path.join(testRoot, 'dangling'), 'junction');
+      await fs.rmdir(gone);
+
+      expect(await service.handle('mv', { src: '/dangling', target: '/dangling2' }, mockSocket)).toBe('file');
+      expect(await isLink(path.join(testRoot, 'dangling2'))).toBe(true);
+      // The name is taken though it leads nowhere
+      await expect(
+        service.handle('mv', { src: '/real.txt', target: '/dangling2' }, mockSocket)
+      ).rejects.toMatchObject({ code: ErrorCode.INVALID_PATH, message: expect.stringContaining('already exists') });
+
+      await service.handle('remove', { path: '/dangling2' }, mockSocket);
+      await expect(fs.lstat(path.join(testRoot, 'dangling2'))).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(await fs.readFile(path.join(testRoot, 'real.txt'), 'utf8')).toBe('real');
+    });
+
+    it('still describes what the link points to with lstat, as the editor tells folders from files by it', async () => {
+      const stats = await service.handle('lstat', { path: '/node_modules/@org/shared' }, mockSocket);
+
+      expect(stats.mode & 0o170000).toBe(0o040000);
+    });
+
+    describe.skipIf(process.platform === 'win32')('to files', () => {
+      beforeEach(async () => {
+        await fs.symlink('real.txt', path.join(testRoot, 'link.txt'));
+      });
+
+      it('removes the link and leaves the file', async () => {
+        await service.handle('remove', { path: '/link.txt' }, mockSocket);
+
+        await expect(fs.lstat(path.join(testRoot, 'link.txt'))).rejects.toMatchObject({ code: 'ENOENT' });
+        expect(await fs.readFile(path.join(testRoot, 'real.txt'), 'utf8')).toBe('real');
+      });
+
+      it('renames the link and leaves the file', async () => {
+        expect(await service.handle('mv', { src: '/link.txt', target: '/renamed.txt' }, mockSocket)).toBe('file');
+
+        await expect(fs.lstat(path.join(testRoot, 'link.txt'))).rejects.toMatchObject({ code: 'ENOENT' });
+        expect(await isLink(path.join(testRoot, 'renamed.txt'))).toBe(true);
+        expect(await fs.readFile(path.join(testRoot, 'real.txt'), 'utf8')).toBe('real');
+        expect(await isLink(path.join(testRoot, 'real.txt'))).toBe(false);
+      });
+
+      it('replaces the link, not the file, when something is moved onto it', async () => {
+        await fs.writeFile(path.join(testRoot, 'other.txt'), 'other');
+
+        await expect(
+          service.handle('mv', { src: '/other.txt', target: '/link.txt' }, mockSocket)
+        ).rejects.toMatchObject({ code: ErrorCode.INVALID_PATH, message: expect.stringContaining('already exists') });
+
+        await service.handle('mv', { src: '/other.txt', target: '/link.txt', opts: { overwrite: true } }, mockSocket);
+        expect(await isLink(path.join(testRoot, 'link.txt'))).toBe(false);
+        expect(await fs.readFile(path.join(testRoot, 'link.txt'), 'utf8')).toBe('other');
+        expect(await fs.readFile(path.join(testRoot, 'real.txt'), 'utf8')).toBe('real');
+      });
+
+      it('still reads and writes the file through the link', async () => {
+        expect((await service.handle('readFile', { path: '/link.txt' }, mockSocket)).contents).toBe('real');
+
+        await service.handle('write', { path: '/link.txt', contents: 'edited' }, mockSocket);
+        expect(await fs.readFile(path.join(testRoot, 'real.txt'), 'utf8')).toBe('edited');
+        expect(await isLink(path.join(testRoot, 'link.txt'))).toBe(true);
+      });
+    });
+  });
+
+  describe('The root itself', () => {
+    const ROOT_PATHS = ['/', '', '.', '/.', './', '/..', '/src/..', undefined];
+
+    beforeEach(async () => {
+      await fs.mkdir(path.join(testRoot, 'src'));
+      await fs.writeFile(path.join(testRoot, 'src', 'index.js'), 'x');
+      await fs.writeFile(path.join(testRoot, 'a.txt'), 'a');
+    });
+
+    const rootIsWhole = async () => {
+      expect((await fs.readdir(testRoot)).sort()).toEqual(['a.txt', 'src']);
+      expect(await fs.readFile(path.join(testRoot, 'src', 'index.js'), 'utf8')).toBe('x');
+    };
+
+    it.each(ROOT_PATHS)('is never removed (%j)', async (rootPath) => {
+      for (const method of ['remove', 'rmdir']) {
+        await expect(service.handle(method, { path: rootPath }, mockSocket)).rejects.toMatchObject({
+          code: ErrorCode.INVALID_PATH,
+          message: expect.stringContaining('root directory'),
+        });
+      }
+      await rootIsWhole();
+    });
+
+    it.each(ROOT_PATHS.filter(rootPath => rootPath !== undefined))('is never moved or replaced (%j)', async (rootPath) => {
+      const calls = [
+        { src: rootPath, target: '/moved' },
+        { src: rootPath, target: '/.spck-editor/.trash/root~1', opts: { deletion: true } },
+        { src: '/a.txt', target: rootPath, opts: { overwrite: true } },
+        { src: '/src', target: rootPath, opts: { overwrite: true } },
+      ];
+      for (const params of calls) {
+        await expect(service.handle('mv', params, mockSocket)).rejects.toMatchObject({
+          code: ErrorCode.INVALID_PATH,
+          message: expect.stringContaining('root directory'),
+        });
+      }
+      await rootIsWhole();
+    });
+
+    it('refuses a path above it', async () => {
+      for (const method of ['remove', 'rmdir']) {
+        await expect(service.handle(method, { path: '../' + path.basename(testRoot) }, mockSocket)).rejects.toMatchObject({
+          code: ErrorCode.INVALID_PATH,
+          message: expect.stringContaining('directory traversal'),
+        });
+      }
+      await rootIsWhole();
+    });
+
+    it('is still listed and read', async () => {
+      expect((await service.handle('readdir', { path: '/' }, mockSocket)).entries.sort()).toEqual(['a.txt', 'src']);
+      expect((await service.handle('exists', { path: '/' }, mockSocket)).exists).toBe(true);
+      expect((await service.handle('lstat', { path: '/' }, mockSocket)).mode & 0o170000).toBe(0o040000);
+      expect((await service.handle('readdirDeep', { path: '/' }, mockSocket)).sort()).toEqual(['a.txt', 'src', 'src/index.js']);
+    });
+
+    it('lets a link to it go as a link', async () => {
+      await fs.symlink(testRoot, path.join(testRoot, 'self'), 'junction');
+
+      await service.handle('remove', { path: '/self' }, mockSocket);
+
+      await expect(fs.lstat(path.join(testRoot, 'self'))).rejects.toMatchObject({ code: 'ENOENT' });
+      await rootIsWhole();
     });
   });
 
