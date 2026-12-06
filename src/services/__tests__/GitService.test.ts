@@ -985,6 +985,80 @@ describe('GitService', () => {
 
       expect(result.success).toBe(true);
     });
+
+    // Checkout Commit: the editor checks the commit out without updating HEAD,
+    // then, with Update HEAD on, moves the branch it read before to the commit
+    describe('without updating HEAD', () => {
+      let first: string;
+      let second: string;
+      const git = (args: string[]) => execGit(args, repoPath);
+      const checkoutCommit = (ref: string, extra: object = {}) =>
+        service.handle('checkout', { dir: '/repo', ref, noUpdateHead: true, ...extra }, mockSocket);
+
+      beforeEach(async () => {
+        await fs.writeFile(path.join(repoPath, 'keep.txt'), 'kept');
+        await git(['add', '.']);
+        await git(['commit', '-m', 'Keep']);
+        first = await git(['rev-parse', 'HEAD']);
+        await fs.writeFile(path.join(repoPath, 'file.txt'), 'second');
+        await fs.writeFile(path.join(repoPath, 'file2.txt'), 'new');
+        await git(['add', '.']);
+        await git(['commit', '-m', 'Second']);
+        second = await git(['rev-parse', 'HEAD']);
+      });
+
+      it('moves the files and the index to the commit and leaves HEAD on its branch', async () => {
+        await checkoutCommit(first);
+
+        expect(await git(['symbolic-ref', '--short', 'HEAD'])).toBe('develop');
+        expect(await git(['rev-parse', 'HEAD'])).toBe(second);
+        expect(await fs.readFile(path.join(repoPath, 'file.txt'), 'utf8')).toBe('content');
+        await expect(fs.access(path.join(repoPath, 'file2.txt'))).rejects.toThrow();
+        // As in browser projects: the difference from the branch shows as staged
+        expect((await git(['status', '--porcelain'])).split('\n').sort()).toEqual(['D  file2.txt', 'M  file.txt']);
+      });
+
+      it('with Update HEAD, moves the branch to the commit and keeps HEAD on it', async () => {
+        const { branch } = await service.handle('currentBranch', { dir: '/repo' }, mockSocket);
+        await checkoutCommit(first);
+        await service.handle('resetHead', { dir: '/repo', branch, oid: first }, mockSocket);
+
+        expect(await git(['symbolic-ref', '--short', 'HEAD'])).toBe('develop');
+        expect(await git(['rev-parse', 'develop'])).toBe(first);
+        expect(await git(['status', '--porcelain'])).toBe('');
+        await expect(fs.access(path.join(repoPath, 'file2.txt'))).rejects.toThrow();
+      });
+
+      it('refuses to overwrite local changes, as a checkout does, and keeps those it does not touch', async () => {
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+        await fs.writeFile(path.join(repoPath, 'file.txt'), 'local edit');
+
+        await expect(checkoutCommit(first)).rejects.toMatchObject({
+          code: ErrorCode.GIT_OPERATION_FAILED,
+          data: { reason: 'LocalChanges' },
+        });
+        expect(await fs.readFile(path.join(repoPath, 'file.txt'), 'utf8')).toBe('local edit');
+        expect(await git(['rev-parse', 'HEAD'])).toBe(second);
+
+        await git(['checkout', '--', 'file.txt']);
+        await fs.writeFile(path.join(repoPath, 'keep.txt'), 'local edit');
+        await fs.writeFile(path.join(repoPath, 'untracked.txt'), 'mine');
+        await expect(checkoutCommit(first)).resolves.toEqual({ success: true });
+        expect(await fs.readFile(path.join(repoPath, 'file.txt'), 'utf8')).toBe('content');
+        expect(await fs.readFile(path.join(repoPath, 'keep.txt'), 'utf8')).toBe('local edit');
+        expect(await fs.readFile(path.join(repoPath, 'untracked.txt'), 'utf8')).toBe('mine');
+      });
+
+      it('overwrites local changes when forced', async () => {
+        await fs.writeFile(path.join(repoPath, 'file.txt'), 'local edit');
+
+        await checkoutCommit(first, { force: true });
+
+        expect(await fs.readFile(path.join(repoPath, 'file.txt'), 'utf8')).toBe('content');
+        await expect(fs.access(path.join(repoPath, 'file2.txt'))).rejects.toThrow();
+        expect(await git(['symbolic-ref', '--short', 'HEAD'])).toBe('develop');
+      });
+    });
   });
 
   describe('Git Operations - branch', () => {
@@ -1128,6 +1202,34 @@ describe('GitService', () => {
         message: expect.stringContaining('Git operation failed'),
       });
       expect(errorLog).toHaveBeenCalled();
+    });
+
+    // A kill or the OOM killer: Git has no exit code, and the work may be half done
+    it.skipIf(process.platform === 'win32')('fails when a signal stops Git, rather than reporting success', async () => {
+      const errorLog = vi.spyOn(console, 'error').mockImplementation(() => {});
+      await execGit(['init'], repoPath);
+      await execGit(['config', 'user.email', 'test@example.com'], repoPath);
+      await execGit(['config', 'user.name', 'Test User'], repoPath);
+      await fs.writeFile(path.join(repoPath, 'file.txt'), 'content');
+      await execGit(['add', '.'], repoPath);
+      await execGit(['commit', '-m', 'Initial'], repoPath);
+      const before = await execGit(['rev-parse', 'HEAD'], repoPath);
+      // The hook's parent is the git commit that runs it
+      const hook = path.join(repoPath, '.git', 'hooks', 'pre-commit');
+      await fs.writeFile(hook, '#!/bin/sh\nkill -9 $PPID\n');
+      await fs.chmod(hook, 0o755);
+      await fs.writeFile(path.join(repoPath, 'file.txt'), 'changed');
+      await execGit(['add', '.'], repoPath);
+
+      await expect(
+        service.handle('commit', { dir: '/repo', message: 'Stopped', author: { name: 'A', email: 'a@example.com' } }, mockSocket)
+      ).rejects.toMatchObject({
+        code: ErrorCode.GIT_OPERATION_FAILED,
+        message: expect.stringContaining('stopped by SIGKILL before it finished'),
+      });
+      expect(await execGit(['rev-parse', 'HEAD'], repoPath)).toBe(before);
+      expect(mockSocket.broadcast.emit).not.toHaveBeenCalled();
+      expect(errorLog).toHaveBeenCalledWith('Git command was stopped:', expect.objectContaining({ signal: 'SIGKILL' }));
     });
 
     it('should handle invalid git directories', async () => {

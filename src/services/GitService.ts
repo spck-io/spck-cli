@@ -448,8 +448,17 @@ export class GitService {
         reject(new Error('Failed to execute git command'));
       });
 
-      git.on('close', (code) => {
-        const exitCode = code || 0;
+      git.on('close', (code, signal) => {
+        // No exit code: a signal (a kill, the OOM killer) stopped Git before it
+        // finished, so whatever it was doing may be half done
+        if (code === null) {
+          console.error('Git command was stopped:', { args, signal });
+          const error = new GitCommandError(null, undefined, stdout + stderr);
+          error.message = `Git command was stopped by ${signal || 'a signal'} before it finished`;
+          reject(error);
+          return;
+        }
+        const exitCode = code;
         if (exitCode !== 0 && !(options.acceptExitCodes && options.acceptExitCodes.includes(exitCode))) {
           // Log full output server-side for debugging
           console.error('Git command failed:', {
@@ -1182,6 +1191,18 @@ export class GitService {
    */
   private async checkout(dir: string, params: any): Promise<{ success: boolean }> {
     const ref = this.sanitizeRef(params.ref);
+    if (params.noUpdateHead) {
+      // The files and the index move to ref and HEAD stays where it is (on its
+      // branch), as the browser's isomorphic-git checkout does with noUpdateHead.
+      // A two-tree read-tree is checkout without moving HEAD: it keeps local
+      // changes that ref doesn't touch and refuses to overwrite the others,
+      // unless forced.
+      await this.execGit(
+        params.force ? ['read-tree', '--reset', '-u', 'HEAD', ref] : ['read-tree', '-m', '-u', 'HEAD', ref],
+        { cwd: dir }
+      );
+      return { success: true };
+    }
     const args = ['checkout'];
     if (params.force) {
       args.push('--force');

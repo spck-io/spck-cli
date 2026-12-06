@@ -343,6 +343,39 @@ describe('ProxyClient Security', () => {
     });
   });
 
+  // Anyone with the client ID can reach the CLI through the relay before
+  // authenticating; a null message used to exit the CLI with an unhandled rejection
+  describe('Messages that are not objects', () => {
+    it.each([null, undefined, 0, 'text', true])('ignores %s from the relay and from Fast Lane', async (data) => {
+      const client = await setupClient();
+      const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      await expect(triggerEvent('client_message', { connectionId: 'odd-1', data })).resolves.toBeUndefined();
+      (client as any).fastLane.hooks.onMessage('odd-2', 'rpc', data);
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(errors).not.toHaveBeenCalled();
+      expect(mockSocket.emit).not.toHaveBeenCalledWith('rpc', expect.anything());
+    });
+
+    it('ignores a relay event without a message', async () => {
+      await setupClient();
+      await expect(triggerEvent('client_message', null)).resolves.toBeUndefined();
+    });
+
+    it('still serves the connection afterwards', async () => {
+      await setupClient();
+      await triggerEvent('client_connecting', { connectionId: 'odd-3' });
+      await triggerEvent('client_message', { connectionId: 'odd-3', data: null });
+      await triggerEvent('client_message', { connectionId: 'odd-3', data: createAuthMessage(TEST_SECRET, TEST_CLIENT_ID) });
+
+      expect(mockSocket.emit).toHaveBeenCalledWith('handshake', expect.objectContaining({
+        connectionId: 'odd-3',
+        data: expect.objectContaining({ type: 'auth_result', success: true }),
+      }));
+    });
+  });
+
   describe('Handshake Bypass Prevention', () => {
     it('should reject protocol_selected from unauthenticated connection', async () => {
       await setupClient();

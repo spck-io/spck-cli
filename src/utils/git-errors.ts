@@ -21,7 +21,8 @@ export type GitFailureReason =
 // In order: the first match wins
 const PATTERNS: Array<[GitFailureReason, RegExp]> = [
   ['MergeConflict', /^CONFLICT \(|Automatic merge failed/m],
-  ['LocalChanges', /local changes to the following files would be overwritten|untracked working tree files would be overwritten|Please commit your changes or stash them/],
+  // The last two are read-tree's (Checkout Commit without updating HEAD)
+  ['LocalChanges', /local changes to the following files would be overwritten|untracked working tree files would be overwritten|Please commit your changes or stash them|Entry '.*' (?:not uptodate|would be overwritten by merge)\. Cannot merge|Untracked working tree file '.*' would be overwritten/],
   ['PushRejected', /! \[rejected\].*\((?:non-fast-forward|fetch first)\)/],
   ['PushDeclined', /! \[remote rejected\]|pre-receive hook declined/],
   ['NotFastForward', /Not possible to fast-forward|divergent branches|Need to specify how to reconcile/],

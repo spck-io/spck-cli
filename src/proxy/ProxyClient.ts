@@ -388,6 +388,7 @@ export class ProxyClient {
     this.socket.on('client_connecting', this.handleClientConnecting.bind(this));
     this.socket.on('multiple_connection_attempt', this.handleMultipleConnection.bind(this));
     this.socket.on('client_message', (msg: ProxyClientMessageEvent) => {
+      if (!msg || typeof msg !== 'object') return;
       if (this.isPinnedElsewhere(msg.connectionId, 'relay')) return;
       // The editor speaking over the relay means it isn't (or is no longer)
       // using Fast Lane for this connection — drop any half-built peer.
@@ -395,7 +396,8 @@ export class ProxyClient {
         this.fastLane.close(msg.connectionId, 'superseded', false);
       }
       this.connectionTransport.set(msg.connectionId, 'relay');
-      return this.handleClientMessage(msg, 'relay');
+      // As on Fast Lane: an unhandled rejection exits the CLI, closing every terminal
+      return this.handleClientMessage(msg, 'relay').catch(() => {});
     });
     this.socket.on('client_disconnected', this.handleClientDisconnected.bind(this));
 
@@ -684,6 +686,9 @@ export class ProxyClient {
    */
   private async handleClientMessage(msg: ProxyClientMessageEvent, transport: 'relay' | 'fastlane'): Promise<void> {
     const { connectionId, data } = msg;
+    // Anyone holding the client ID can send through the relay, before any
+    // authentication; a message that isn't an object has nothing to read
+    if (!data || typeof data !== 'object') return;
 
     try {
       // Handle handshake protocol messages
