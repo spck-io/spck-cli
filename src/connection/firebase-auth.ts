@@ -18,7 +18,7 @@ import { logAuth } from '../utils/logger.js';
 import { printQr } from '../utils/qr.js';
 import { t } from '../i18n/index.js';
 import { fetchServerList, selectBestServer, isValidDomain } from '../config/server-selection.js';
-import { createAuthKeyPair } from './auth-seal.js';
+import { createAuthKeyPair, verificationCode } from './auth-seal.js';
 
 const AUTH_TIMEOUT = 10 * 60 * 1000; // 10 minutes
 const FIREBASE_AUTH_BASE_URL = 'https://spck.io/auth';
@@ -211,6 +211,7 @@ export async function authenticateWithFirebase(onInteractiveAuth?: () => void): 
   printQr(manualUrl);
 
   console.log('\n' + t('auth.visitUrl', { url: manualUrl }) + '\n');
+  console.log(t('auth.verificationCode', { code: verificationCode(keyPair.publicKey) }) + '\n');
   console.log(t('auth.waiting') + '\n');
 
   // 7. Wait for authentication from either source (browser or manual)

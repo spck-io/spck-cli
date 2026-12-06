@@ -22,6 +22,7 @@
     "couldNotOpenBrowser": "Impossible d’ouvrir le navigateur automatiquement : {{message}}",
     "manualAuthHint": "Si le navigateur ne s’ouvre pas, authentifiez-vous manuellement :",
     "visitUrl": "Ou visitez : {{url}}",
+    "verificationCode": "Code de vérification : {{code}} (la page de connexion affiche le même code)",
     "waiting": "En attente de l’authentification (délai : 10 minutes)...",
     "success": "Authentification réussie !",
     "userId": "ID utilisateur : {{userId}}",

@@ -22,6 +22,7 @@
     "couldNotOpenBrowser": "Tidak dapat membuka peramban secara otomatis: {{message}}",
     "manualAuthHint": "Jika peramban tidak terbuka, lakukan autentikasi secara manual:",
     "visitUrl": "Atau kunjungi: {{url}}",
+    "verificationCode": "Kode verifikasi: {{code}} (halaman masuk menampilkan kode yang sama)",
     "waiting": "Menunggu autentikasi (batas waktu: 10 menit)...",
     "success": "Autentikasi berhasil!",
     "userId": "ID Pengguna: {{userId}}",

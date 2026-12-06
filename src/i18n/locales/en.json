@@ -22,6 +22,7 @@
     "couldNotOpenBrowser": "Could not open browser automatically: {{message}}",
     "manualAuthHint": "If browser doesn't open, authenticate manually:",
     "visitUrl": "Or visit: {{url}}",
+    "verificationCode": "Verification code: {{code}} (the sign-in page shows the same code)",
     "waiting": "Waiting for authentication (timeout: 10 minutes)...",
     "success": "Authentication successful!",
     "userId": "User ID: {{userId}}",

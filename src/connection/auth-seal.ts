@@ -19,6 +19,17 @@ export interface AuthKeyPair {
   openRefreshToken(value: string): string;
 }
 
+/**
+ * A short code from the link's public key, printed beside the link. The sign-in
+ * page shows the same code (pvVerificationCodeAsync in
+ * app/views/auth/auth.template.js), so whoever signs in can check that the CLI
+ * they are signing in is the one in front of them.
+ */
+export function verificationCode(publicKey: string): string {
+  const hex = crypto.createHash('sha256').update(publicKey, 'utf8').digest('hex').slice(0, 8).toUpperCase();
+  return `${hex.slice(0, 4)}-${hex.slice(4)}`;
+}
+
 export function createAuthKeyPair(code: string): AuthKeyPair {
   const ecdh = crypto.createECDH('prime256v1');
   const publicKey = ecdh.generateKeys().toString('base64url');

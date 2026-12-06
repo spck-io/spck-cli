@@ -22,6 +22,7 @@
     "couldNotOpenBrowser": "无法自动打开浏览器: {{message}}",
     "manualAuthHint": "如果浏览器未打开，请手动进行身份验证:",
     "visitUrl": "或访问: {{url}}",
+    "verificationCode": "验证码: {{code}}（登录页面会显示相同的代码）",
     "waiting": "等待身份验证中（超时时间: 10分钟）...",
     "success": "身份验证成功！",
     "userId": "用户 ID: {{userId}}",

@@ -22,6 +22,7 @@
     "couldNotOpenBrowser": "ブラウザを自動的に開けませんでした: {{message}}",
     "manualAuthHint": "ブラウザが開かない場合は、手動で認証してください:",
     "visitUrl": "または次のURLにアクセス: {{url}}",
+    "verificationCode": "確認コード: {{code}}（サインインページにも同じコードが表示されます）",
     "waiting": "認証を待っています（タイムアウト: 10分）...",
     "success": "認証に成功しました！",
     "userId": "ユーザーID: {{userId}}",

@@ -7,7 +7,9 @@ vi.mock('../../utils/qr.js', () => ({ printQr: vi.fn() }));
 vi.mock('jsonwebtoken', () => ({ default: { decode: vi.fn() } }));
 vi.mock('../../config/credentials.js', () => ({ saveCredentials: vi.fn() }));
 vi.mock('../../utils/logger.js', () => ({ logAuth: vi.fn() }));
-vi.mock('../../i18n/index.js', () => ({ t: (key: string) => key }));
+vi.mock('../../i18n/index.js', () => ({
+  t: (key: string, params?: Record<string, string>) => [key, ...Object.values(params ?? {})].join(' '),
+}));
 vi.mock('../../config/server-selection.js', () => ({
   fetchServerList: vi.fn().mockResolvedValue([]),
   selectBestServer: vi.fn().mockResolvedValue({ server: { url: 'cli-na-1.spck.io' } }),
@@ -20,6 +22,7 @@ import { printQr } from '../../utils/qr.js';
 import jwt from 'jsonwebtoken';
 import { saveCredentials } from '../../config/credentials.js';
 import { abortCurrentAuth, authenticateWithFirebase, getValidFirebaseToken } from '../firebase-auth.js';
+import { verificationCode } from '../auth-seal.js';
 import { sealForCli } from './seal-helper.js';
 
 describe('authenticateWithFirebase()', () => {
@@ -120,6 +123,17 @@ describe('authenticateWithFirebase()', () => {
     });
     expect(saveCredentials).toHaveBeenCalledOnce();
     expect(callbackServer.close).toHaveBeenCalled();
+  });
+
+  it('prints the link key\'s verification code after the link, for comparing with the sign-in page', async () => {
+    const { result, url } = await startAuth();
+    const printed = vi.mocked(console.log).mock.calls.map(([line]) => String(line).trim());
+    const link = printed.findIndex(line => line.startsWith('auth.visitUrl'));
+
+    expect(link).toBeGreaterThan(-1);
+    expect(printed[link + 1]).toBe(`auth.verificationCode ${verificationCode(linkParams(url).get('pk')!)}`);
+    completeViaRelay();
+    await result;
   });
 
   it('accepts the optional localhost POST and stops relay polling', async () => {

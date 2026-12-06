@@ -22,6 +22,7 @@
     "couldNotOpenBrowser": "브라우저를 자동으로 열 수 없습니다: {{message}}",
     "manualAuthHint": "브라우저가 열리지 않으면 수동으로 인증하세요:",
     "visitUrl": "또는 다음 URL을 방문하세요: {{url}}",
+    "verificationCode": "확인 코드: {{code}} (로그인 페이지에 같은 코드가 표시됩니다)",
     "waiting": "인증 대기 중 (시간 초과: 10분)...",
     "success": "인증에 성공했습니다!",
     "userId": "사용자 ID: {{userId}}",

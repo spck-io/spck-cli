@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createAuthKeyPair } from '../auth-seal.js';
+import { createAuthKeyPair, verificationCode } from '../auth-seal.js';
 import { sealForCli } from './seal-helper.js';
 
 const CODE = 'a'.repeat(64);
@@ -34,5 +34,18 @@ describe('createAuthKeyPair()', () => {
 
   it('generates a new key for every session', () => {
     expect(createAuthKeyPair(CODE).publicKey).not.toBe(createAuthKeyPair(CODE).publicKey);
+  });
+});
+
+describe('verificationCode()', () => {
+  // The same value is in app/views/auth/auth.template.spec.js: the page and the terminal must agree
+  it('is the first four bytes of the key\'s SHA-256, in two groups', () => {
+    expect(verificationCode('spck-test-public-key')).toBe('022E-BB3D');
+  });
+
+  it('differs between sessions', () => {
+    const codes = [createAuthKeyPair(CODE), createAuthKeyPair(CODE)].map(pair => verificationCode(pair.publicKey));
+    expect(codes[0]).toMatch(/^[0-9A-F]{4}-[0-9A-F]{4}$/);
+    expect(codes[0]).not.toBe(codes[1]);
   });
 });
