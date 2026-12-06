@@ -181,6 +181,64 @@ describe('GitService', () => {
       expect(requestAuth).toHaveBeenCalledTimes(1);
       expect(askpass.wasCancelled()).toBe(true);
     });
+
+    it('stops Git at a prompt when the editor that was asked disconnects', async () => {
+      // A socket that keeps its listeners, and goes away once asked
+      const listeners = new Map<string, Set<(...args: any[]) => void>>();
+      const socket = {
+        ...mockSocket,
+        on: vi.fn((event: string, listener: (...args: any[]) => void) => {
+          if (!listeners.has(event)) listeners.set(event, new Set());
+          listeners.get(event)!.add(listener);
+          return socket;
+        }),
+        off: vi.fn((event: string, listener: (...args: any[]) => void) => {
+          listeners.get(event)?.delete(listener);
+          return socket;
+        }),
+        emit: vi.fn((event: string, message: any) => {
+          if (event === 'rpc' && message.method === 'git.requestAuth') {
+            setTimeout(() => listeners.get('disconnect')?.forEach((listener) => listener('transport close')), 10);
+          }
+          return true;
+        }),
+      };
+      const askpass = await (service as any).setupAskpass(socket);
+      try {
+        await expect(credentialFill(askpass.env)).rejects.toThrow(/could not read Password/);
+      } finally {
+        askpass.cleanup();
+      }
+      expect(askpass.wasCancelled()).toBe(true);
+      // Nothing is left listening on the socket
+      expect(listeners.get('rpc')?.size ?? 0).toBe(0);
+      expect(listeners.get('disconnect')?.size ?? 0).toBe(0);
+    });
+
+    it('stops listening for a disconnect once the editor answers', async () => {
+      const listeners = new Map<string, Set<(...args: any[]) => void>>();
+      const socket = {
+        ...mockSocket,
+        on: vi.fn((event: string, listener: (...args: any[]) => void) => {
+          if (!listeners.has(event)) listeners.set(event, new Set());
+          listeners.get(event)!.add(listener);
+          return socket;
+        }),
+        off: vi.fn((event: string, listener: (...args: any[]) => void) => {
+          listeners.get(event)?.delete(listener);
+          return socket;
+        }),
+        emit: vi.fn((event: string, message: any) => {
+          if (event === 'rpc' && message.method === 'git.requestAuth') {
+            setTimeout(() => listeners.get('rpc')?.forEach((listener) => listener({ id: message.id, result: { password: 'secret' } })), 10);
+          }
+          return true;
+        }),
+      };
+      await expect((service as any).requestAuth(socket, { prompt: 'Password:', type: 'askpass' })).resolves.toEqual({ password: 'secret' });
+      expect(listeners.get('rpc')?.size ?? 0).toBe(0);
+      expect(listeners.get('disconnect')?.size ?? 0).toBe(0);
+    });
   });
 
   describe('remote operations', () => {
@@ -582,6 +640,30 @@ describe('GitService', () => {
       await execGit(['config', 'user.name', 'Test User'], repoPath);
       await fs.writeFile(path.join(repoPath, 'file.txt'), 'content');
       await execGit(['add', '.'], repoPath);
+    });
+
+    it('runs Git and its hooks with English messages, and the user\'s locale for the rest', async () => {
+      const seen = path.join(testRoot, 'hook-env.txt');
+      const hook = path.join(repoPath, '.git', 'hooks', 'pre-commit');
+      await fs.writeFile(hook, `#!/bin/sh\nenv > "${seen.replace(/\\/g, '/')}"\n`);
+      await fs.chmod(hook, 0o755);
+      vi.stubEnv('LC_ALL', 'de_DE.UTF-8');
+      vi.stubEnv('LANGUAGE', 'de');
+      vi.stubEnv('LANG', 'fr_FR.UTF-8');
+      try {
+        await service.handle('commit', { dir: '/repo', message: 'With a hook', author: { name: 'A', email: 'a@example.com' } }, mockSocket);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+
+      const lines = (await fs.readFile(seen, 'utf8')).split('\n');
+      expect(lines).toContain('LC_MESSAGES=C');
+      // The character set and the other categories are still the user's
+      expect(lines).toContain('LC_CTYPE=de_DE.UTF-8');
+      expect(lines).toContain('LC_TIME=de_DE.UTF-8');
+      expect(lines).toContain('LANG=fr_FR.UTF-8');
+      expect(lines.some(line => line.startsWith('LC_ALL='))).toBe(false);
+      expect(lines.some(line => line.startsWith('LANGUAGE='))).toBe(false);
     });
 
     it('should create a commit', async () => {
@@ -1085,6 +1167,60 @@ describe('GitService', () => {
       const status = await execGit(['status', '--porcelain'], repoPath);
       expect(status).not.toContain('A  new.txt');
       expect(status).toContain('?? new.txt');
+    });
+
+    it('unstages a new file that was edited after staging, and keeps the edits', async () => {
+      await fs.writeFile(path.join(repoPath, 'new.txt'), 'one\n');
+      await execGit(['add', 'new.txt'], repoPath);
+      await fs.writeFile(path.join(repoPath, 'new.txt'), 'one\ntwo\n');
+      expect(await execGit(['status', '--porcelain'], repoPath)).toBe('AM new.txt');
+
+      const result = await service.handle('remove', { dir: '/repo', filepaths: ['new.txt'] }, mockSocket);
+
+      expect(result.success).toBe(true);
+      expect(await execGit(['status', '--porcelain'], repoPath)).toBe('?? new.txt');
+      expect(await fs.readFile(path.join(repoPath, 'new.txt'), 'utf8')).toBe('one\ntwo\n');
+    });
+
+    it('unstages the whole batch when one of its files was edited after staging', async () => {
+      for (const name of ['a.txt', 'b.txt', 'c.txt']) await fs.writeFile(path.join(repoPath, name), 'one\n');
+      await execGit(['add', 'a.txt', 'b.txt', 'c.txt'], repoPath);
+      await fs.writeFile(path.join(repoPath, 'b.txt'), 'edited\n');
+
+      await service.handle('remove', { dir: '/repo', filepaths: ['a.txt', 'b.txt', 'c.txt'] }, mockSocket);
+
+      expect((await execGit(['status', '--porcelain'], repoPath)).split('\n')).toEqual(['?? a.txt', '?? b.txt', '?? c.txt']);
+    });
+
+    it('stages the deletion of a tracked file, also one with a staged edit', async () => {
+      await fs.writeFile(path.join(repoPath, 'second.txt'), 'content');
+      await execGit(['add', 'second.txt'], repoPath);
+      await execGit(['commit', '-m', 'Second'], repoPath);
+      // file.txt deleted; second.txt edited, staged, then deleted
+      await fs.rm(path.join(repoPath, 'file.txt'));
+      await fs.writeFile(path.join(repoPath, 'second.txt'), 'changed');
+      await execGit(['add', 'second.txt'], repoPath);
+      await fs.rm(path.join(repoPath, 'second.txt'));
+      // (The helper trims Git's output, which would take the status's leading space)
+      expect(await execGit(['diff', '--cached', '--name-status'], repoPath)).toBe('M\tsecond.txt');
+      expect(await execGit(['diff', '--name-status'], repoPath)).toBe('D\tfile.txt\nD\tsecond.txt');
+
+      await service.handle('remove', { dir: '/repo', filepaths: ['file.txt', 'second.txt'] }, mockSocket);
+
+      expect(await execGit(['diff', '--cached', '--name-status'], repoPath)).toBe('D\tfile.txt\nD\tsecond.txt');
+      expect(await execGit(['diff', '--name-status'], repoPath)).toBe('');
+    });
+
+    it('passes over a path that is no longer in the index, as the editor\'s own Git does', async () => {
+      await fs.writeFile(path.join(repoPath, 'new.txt'), 'content');
+      await execGit(['add', 'new.txt'], repoPath);
+
+      const result = await service.handle('remove', { dir: '/repo', filepaths: ['gone.txt', 'new.txt'] }, mockSocket);
+
+      expect(result.success).toBe(true);
+      expect(await execGit(['status', '--porcelain'], repoPath)).toBe('?? new.txt');
+      // A tracked file the call didn't name stays
+      expect(await execGit(['ls-files'], repoPath)).toBe('file.txt');
     });
 
     it('should broadcast change notification', async () => {

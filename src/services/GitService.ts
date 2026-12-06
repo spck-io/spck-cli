@@ -12,6 +12,7 @@ import { AuthenticatedSocket, ErrorCode, createRPCError, linkOutsideRootError } 
 import { logGitRead, logGitWrite } from '../utils/logger.js';
 import { hasParentSegment, isPathInside, linksStayInside, toRelativeClientPath } from '../utils/paths.js';
 import { GitCommandError, classifyGitFailure } from '../utils/git-errors.js';
+import { withEnglishGitMessages } from '../utils/git-locale.js';
 
 interface ExecGitOptions {
   cwd?: string;
@@ -416,7 +417,8 @@ export class GitService {
     return new Promise((resolve, reject) => {
       const git = spawn('git', args, {
         cwd: options.cwd,
-        env: { ...process.env, ...options.env },
+        // The CLI reads Git's messages (conflicts, rejected pushes, sign-in prompts), so they are in English
+        env: withEnglishGitMessages({ ...process.env, ...options.env }),
         stdio: options.input !== undefined ? ['pipe', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe'],
       });
 
@@ -939,6 +941,14 @@ export class GitService {
 
   /**
    * Remove files from index (git rm --cached)
+   *
+   * The editor asks for this to stage a file deleted from the working tree,
+   * and to unstage a new file (one that is not in HEAD), and drops the paths
+   * from the index whatever their content, as its own Git does. -f lets Git
+   * drop a new file whose staged content differs from the file and from HEAD
+   * (edited after staging); with --cached the working tree is left alone.
+   * A path that is no longer in the index is passed over, so one stale path
+   * doesn't stop the rest of the batch.
    */
   private async remove(dir: string, params: any, socket: AuthenticatedSocket): Promise<{ success: boolean }> {
     // Skip if no files to remove (prevents "No pathspec was given" error)
@@ -951,7 +961,7 @@ export class GitService {
 
     // Use -- separator to prevent filenames being interpreted as flags (command injection prevention)
     for (const batch of batchPaths(sanitizedPaths)) {
-      await this.execGit(['--literal-pathspecs', 'rm', '--cached', '--', ...batch], { cwd: dir });
+      await this.execGit(['--literal-pathspecs', 'rm', '--cached', '-f', '--ignore-unmatch', '--', ...batch], { cwd: dir });
     }
 
     // Send change notification
@@ -1822,7 +1832,7 @@ export class GitService {
       // Set up one-time response listener (no timeout - wait indefinitely for user input)
       const responseHandler = (response: any) => {
         if (response.id === requestId) {
-          socket.off('rpc', responseHandler);
+          stopListening();
           if (response.error) {
             reject(new Error(response.error.message));
           } else {
@@ -1830,8 +1840,19 @@ export class GitService {
           }
         }
       };
+      // The editor that was asked went away: no answer will come, so Git
+      // stops at the prompt rather than waiting with it forever
+      const disconnectHandler = () => {
+        stopListening();
+        reject(new Error('The editor disconnected'));
+      };
+      const stopListening = () => {
+        socket.off('rpc', responseHandler);
+        socket.off('disconnect', disconnectHandler);
+      };
 
       socket.on('rpc', responseHandler);
+      socket.on('disconnect', disconnectHandler);
 
       // Send request to client
       socket.emit('rpc', {
