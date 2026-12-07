@@ -182,6 +182,91 @@ describe('GitService', () => {
       expect(askpass.wasCancelled()).toBe(true);
     });
 
+    // The helper's server, on 127.0.0.1: every program on the machine can reach it
+    async function askpassPort(env: Record<string, string>): Promise<number> {
+      const script = await fs.readFile(env.GIT_ASKPASS, 'utf8');
+      return Number(/127\.0\.0\.1:(\d+)/.exec(script)![1]);
+    }
+
+    function post(port: number, body: string): Promise<{ status: number | undefined; text: string }> {
+      return new Promise((resolve, reject) => {
+        const req = http.request({ hostname: '127.0.0.1', port, path: '/askpass', method: 'POST', agent: false }, (res) => {
+          let text = '';
+          res.on('data', (chunk) => (text += chunk));
+          res.on('end', () => resolve({ status: res.statusCode, text }));
+        });
+        req.on('error', reject);
+        req.end(body);
+      });
+    }
+
+    it('asks the editor nothing for another program that reaches the helper without the run\'s secret', async () => {
+      const requestAuth = vi.spyOn(service as any, 'requestAuth').mockResolvedValue({ password: 'secret' });
+      const askpass = await (service as any).setupAskpass(mockSocket);
+      try {
+        const port = await askpassPort(askpass.env);
+        // As the helper sent prompts before, without a secret
+        expect(await post(port, 'Password for \'https://github.com\': ')).toEqual({ status: 403, text: '' });
+        // A wrong secret, one of the same length, and another run's
+        expect(await post(port, 'guess\nPassword:')).toEqual({ status: 403, text: '' });
+        expect(await post(port, `${'0'.repeat(64)}\nPassword:`)).toEqual({ status: 403, text: '' });
+        const other = await (service as any).setupAskpass(mockSocket);
+        other.cleanup();
+        expect(await post(port, `${other.env.SPCK_ASKPASS_TOKEN}\nPassword:`)).toEqual({ status: 403, text: '' });
+        expect(requestAuth).not.toHaveBeenCalled();
+        // Refusing them doesn't stop the run's own Git as a cancel would
+        expect(askpass.wasCancelled()).toBe(false);
+        expect(await post(port, `${askpass.env.SPCK_ASKPASS_TOKEN}\nPassword:`)).toEqual({ status: 200, text: 'secret' });
+        expect(requestAuth).toHaveBeenCalledTimes(1);
+      } finally {
+        askpass.cleanup();
+      }
+    });
+
+    it.each([['curl', true], ['node', false]])('gives each run its own secret, in the helper\'s environment only, through %s', async (_name, curl) => {
+      (service as any)._hasCurl = curl;
+      const first = await (service as any).setupAskpass(mockSocket);
+      const second = await (service as any).setupAskpass(mockSocket);
+      try {
+        expect(first.env.SPCK_ASKPASS_TOKEN).toMatch(/^[0-9a-f]{64}$/);
+        expect(second.env.SPCK_ASKPASS_TOKEN).not.toBe(first.env.SPCK_ASKPASS_TOKEN);
+        // Not in the helper's files, which other programs can read, nor on a command line they start
+        const dir = path.dirname(first.env.GIT_ASKPASS);
+        const files = (await fs.readdir(dir)).filter((name) => name.startsWith('spck-askpass-'));
+        for (const name of files) {
+          expect(await fs.readFile(path.join(dir, name), 'utf8')).not.toContain(first.env.SPCK_ASKPASS_TOKEN);
+        }
+      } finally {
+        first.cleanup();
+        second.cleanup();
+      }
+    });
+
+    it('asks nothing with the secret once its run has ended, on a connection still open', async () => {
+      const requestAuth = vi.spyOn(service as any, 'requestAuth').mockResolvedValue({ password: 'secret' });
+      const askpass = await (service as any).setupAskpass(mockSocket);
+      const port = await askpassPort(askpass.env);
+      const token = askpass.env.SPCK_ASKPASS_TOKEN;
+      // A request begun during the run, finished after it
+      const answer = new Promise<{ status: number | undefined; text: string }>((resolve, reject) => {
+        const req = http.request({ hostname: '127.0.0.1', port, path: '/askpass', method: 'POST', agent: false }, (res) => {
+          let text = '';
+          res.on('data', (chunk) => (text += chunk));
+          res.on('end', () => resolve({ status: res.statusCode, text }));
+        });
+        req.on('error', reject);
+        req.write(token.slice(0, 10));
+        setTimeout(() => {
+          askpass.cleanup();
+          req.end(`${token.slice(10)}\nPassword:`);
+        }, 100);
+      });
+      expect(await answer).toEqual({ status: 403, text: '' });
+      expect(requestAuth).not.toHaveBeenCalled();
+      // And no new connection is taken
+      await expect(post(port, `${token}\nPassword:`)).rejects.toThrow();
+    });
+
     it('stops Git at a prompt when the editor that was asked disconnects', async () => {
       // A socket that keeps its listeners, and goes away once asked
       const listeners = new Map<string, Set<(...args: any[]) => void>>();

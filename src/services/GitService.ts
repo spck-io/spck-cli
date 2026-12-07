@@ -14,6 +14,18 @@ import { hasParentSegment, isPathInside, linksStayInside, toRelativeClientPath }
 import { GitCommandError, classifyGitFailure } from '../utils/git-errors.js';
 import { withEnglishGitMessages } from '../utils/git-locale.js';
 
+// The askpass script's secret for the Git run that started it (setupAskpass)
+const ASKPASS_TOKEN_VAR = 'SPCK_ASKPASS_TOKEN';
+// A prompt and the secret fit well within this
+const ASKPASS_MAX_BODY = 64 * 1024;
+
+// Whether a secret sent is the run's, in time that doesn't depend on where they differ
+function sameSecret(sent: string, token: string): boolean {
+  const a = Buffer.from(sent);
+  const b = Buffer.from(token);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
 interface ExecGitOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
@@ -1750,6 +1762,12 @@ export class GitService {
    * Creates a temporary HTTP server and shell script that SSH_ASKPASS/GIT_ASKPASS
    * points to. When SSH or git needs a passphrase/password, it calls the script,
    * which forwards the prompt to the client via requestAuth.
+   *
+   * The server listens on 127.0.0.1, which every program on the machine can
+   * reach, another user's or a web page's too. Only a request carrying this
+   * run's secret raises a prompt: the secret is made for the run, handed to the
+   * script in Git's environment (never on a command line or in a file), sent as
+   * the first line of the request's body, and refused once the run has ended.
    */
   private async setupAskpass(socket: AuthenticatedSocket): Promise<{
     env: Record<string, string>;
@@ -1758,12 +1776,34 @@ export class GitService {
   }> {
     return new Promise((resolve, reject) => {
       let cancelled = false;
+      let active = true;
+      const token = crypto.randomBytes(32).toString('hex');
+      const refuse = (res: http.ServerResponse) => {
+        res.writeHead(403, { 'Content-Type': 'text/plain' });
+        res.end('');
+      };
       const server = http.createServer((req, res) => {
         let body = '';
-        req.on('data', (chunk: Buffer) => { body += chunk.toString(); });
+        let tooLong = false;
+        req.on('data', (chunk: Buffer) => {
+          // A prompt is a line: a body this long isn't the script's
+          if (tooLong || body.length + chunk.length > ASKPASS_MAX_BODY) {
+            tooLong = true;
+            body = '';
+            return;
+          }
+          body += chunk.toString();
+        });
         req.on('end', async () => {
+          // The run's secret, then the prompt. A request without it, or after the run, asks nothing (and doesn't
+          // count as cancelling)
+          const newline = body.indexOf('\n');
+          if (tooLong || !active || newline === -1 || !sameSecret(body.slice(0, newline), token)) {
+            refuse(res);
+            return;
+          }
           try {
-            const prompt = body || 'Password:';
+            const prompt = body.slice(newline + 1) || 'Password:';
             const result = await this.requestAuth(socket, {
               prompt,
               type: 'askpass'
@@ -1774,8 +1814,7 @@ export class GitService {
             // Cancelled in the editor (or it couldn't ask). An error makes the
             // script exit non-zero, so Git and SSH stop rather than ask again.
             cancelled = true;
-            res.writeHead(403, { 'Content-Type': 'text/plain' });
-            res.end('');
+            refuse(res);
           }
         });
       });
@@ -1797,12 +1836,15 @@ export class GitService {
         if (this.hasCurl()) {
           // Use curl directly — available on macOS, most Linux, and newer Windows.
           // -f: exit non-zero, printing nothing, when the prompt was cancelled.
-          command = `curl -sf --max-time 0 -X POST -d "$1" "http://127.0.0.1:${port}/askpass" 2>/dev/null`;
+          // The secret goes in through stdin (printf is built into sh, so it is on
+          // no command line), then the prompt; --data-binary keeps the line break.
+          command = `printf '%s\\n%s' "$${ASKPASS_TOKEN_VAR}" "$1" | ` +
+            `curl -sf --max-time 0 -X POST --data-binary @- "http://127.0.0.1:${port}/askpass" 2>/dev/null`;
         } else {
           // Fallback to Node.js script (node is always available since we're running on it)
           const jsPath = path.join(os.tmpdir(), `spck-askpass-${id}.js`);
           fs.writeFileSync(jsPath, [
-            `const h=require('http'),d=process.argv[2]||'';`,
+            `const h=require('http'),d=(process.env.${ASKPASS_TOKEN_VAR}||'')+'\\n'+(process.argv[2]||'');`,
             `const r=h.request({hostname:'127.0.0.1',port:${port},path:'/askpass',method:'POST',` +
               `headers:{'Content-Length':Buffer.byteLength(d)}},s=>{let b='';s.on('data',c=>b+=c);` +
               `s.on('end',()=>{if(s.statusCode!==200)process.exit(1);process.stdout.write(b)})});`,
@@ -1816,6 +1858,8 @@ export class GitService {
         fs.writeFileSync(scriptPath, `#!/bin/sh\n${command}\n`, { mode: 0o700 });
 
         const cleanup = () => {
+          // A connection still open after the run gets no prompt with the secret either
+          active = false;
           server.close();
           for (const f of filesToClean) {
             try { fs.unlinkSync(f); } catch (_) { /* ignore */ }
@@ -1826,6 +1870,7 @@ export class GitService {
           env: {
             GIT_ASKPASS: scriptPath,
             SSH_ASKPASS: scriptPath,
+            [ASKPASS_TOKEN_VAR]: token,
             SSH_ASKPASS_REQUIRE: 'force',
             DISPLAY: process.env.DISPLAY || ':0',
             GIT_TERMINAL_PROMPT: '0',
