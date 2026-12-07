@@ -650,6 +650,33 @@ describe('GitService', () => {
       expect(errorLog).not.toHaveBeenCalled();
     });
 
+    // The editor shows its own message for a project folder that isn't a repository (or no longer is)
+    it('says a folder is not a Git repository, for a read and for a change', async () => {
+      await fs.mkdir(path.join(testRoot, 'plain'));
+      await fs.writeFile(path.join(testRoot, 'plain', 'a.txt'), 'a');
+      const notARepository = { code: ErrorCode.GIT_OPERATION_FAILED, data: expect.objectContaining({ reason: 'NotARepository' }) };
+      for (const [method, params] of [
+        ['currentBranch', {}], ['status', {}], ['log', {}], ['listBranches', {}], ['add', { filepaths: ['a.txt'] }],
+        ['commit', { message: 'm', author: { name: 'Test', email: 'test@example.com' } }], ['fetch', { remote: 'origin' }],
+      ] as const) {
+        await expect(service.handle(method, { dir: '/plain', ...params }, mockSocket)).rejects.toMatchObject(notARepository);
+      }
+      // A remote that isn't one is still the remote's
+      await expect(service.handle('fetch', { dir: '/repo', remote: path.join(testRoot, 'missing') }, mockSocket))
+        .rejects.toMatchObject({ data: expect.objectContaining({ reason: 'RepositoryNotFound' }) });
+    });
+
+    // Its .git removed on the computer, a project still answered "initialized" from the cache, so the editor never offered to initialize it
+    it('answers that a folder whose repository was removed is no longer one, after a command finds it gone', async () => {
+      await fs.mkdir(path.join(testRoot, 'gone'));
+      await execGit(['init', '-q'], path.join(testRoot, 'gone'));
+      expect(await service.handle('isInitialized', { dir: '/gone' }, mockSocket)).toBe(true);
+      await fs.rm(path.join(testRoot, 'gone', '.git'), { recursive: true, force: true });
+      await expect(service.handle('status', { dir: '/gone' }, mockSocket))
+        .rejects.toMatchObject({ data: expect.objectContaining({ reason: 'NotARepository' }) });
+      expect(await service.handle('isInitialized', { dir: '/gone' }, mockSocket)).toBe(false);
+    });
+
     // "No branch" made the editor take HEAD for detached: Checkout Commit then left the branch where it was
     it('fails, rather than answer no branch, when the branch cannot be read', async () => {
       await fs.mkdir(path.join(testRoot, 'plain'));

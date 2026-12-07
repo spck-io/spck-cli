@@ -23,6 +23,8 @@ describe('classifyGitFailure', () => {
     ['RemoteRefNotFound', "fatal: couldn't find remote ref feature"],
     ['NetworkError', "fatal: unable to access 'https://nowhere.invalid/repo.git/': Could not resolve host: nowhere.invalid"],
     ['NetworkError', 'ssh: connect to host localhost port 2222: Connection refused\nfatal: Could not read from remote repository.'],
+    ['NotARepository', 'fatal: not a git repository (or any of the parent directories): .git'],
+    ['NotARepository', "fatal: not a git repository: '/home/me/project/.git'"],
   ])('reads %s', (reason, output) => {
     expect(classifyGitFailure(output)).toBe(reason);
   });

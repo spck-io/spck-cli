@@ -351,6 +351,8 @@ export class GitService {
         throw error; // Re-throw RPC errors
       }
       const reason = error instanceof GitCommandError ? error.reason : undefined;
+      // The folder stopped being a repository: the editor's next check gets the answer from Git, not the cache
+      if (reason === 'NotARepository') this.gitRepoCache.delete(gitCwd);
       throw createRPCError(
         ErrorCode.GIT_OPERATION_FAILED,
         `Git operation failed: ${error.message}`,

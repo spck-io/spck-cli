@@ -16,7 +16,8 @@ export type GitFailureReason =
   | 'RepositoryNotFound'
   | 'RemoteRefNotFound'
   | 'HostKeyFailed'
-  | 'NetworkError';
+  | 'NetworkError'
+  | 'NotARepository';
 
 // In order: the first match wins
 const PATTERNS: Array<[GitFailureReason, RegExp]> = [
@@ -31,6 +32,9 @@ const PATTERNS: Array<[GitFailureReason, RegExp]> = [
   ['RepositoryNotFound', /Repository not found|repository '.*' not found|does not appear to be a git repository|The requested URL returned error: 404/i],
   ['RemoteRefNotFound', /couldn't find remote ref|Remote branch .* not found/i],
   ['NetworkError', /Could not resolve host|Could not resolve hostname|Failed to connect to|Connection refused|Connection timed out|Operation timed out|Network is unreachable|No route to host|SSL certificate problem|Connection reset|RPC failed|early EOF/i],
+  // The project's folder, not a remote ("'origin' does not appear to be a git repository" is RepositoryNotFound).
+  // Git's own words: the CLI runs it in English (withEnglishGitMessages)
+  ['NotARepository', /^fatal: not a git repository\b/m],
 ];
 
 export function classifyGitFailure(output: string): GitFailureReason | undefined {
@@ -51,6 +55,7 @@ const DESCRIPTIONS: Record<GitFailureReason, string> = {
   RemoteRefNotFound: 'remote branch not found',
   HostKeyFailed: 'SSH host key verification failed',
   NetworkError: 'could not reach the Git server',
+  NotARepository: 'the folder is not a Git repository',
 };
 
 /**
