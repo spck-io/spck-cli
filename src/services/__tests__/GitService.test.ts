@@ -7,6 +7,7 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import * as os from 'os';
 import * as http from 'http';
+import * as crypto from 'crypto';
 import { spawn } from 'child_process';
 import { GitService } from '../GitService.js';
 import { ErrorCode } from '../../types.js';
@@ -537,14 +538,11 @@ describe('GitService', () => {
     it('should prevent access outside root', async () => {
       // Path validation clamps to root, so the directory just won't exist
       // This will result in a git error rather than a path validation error
-      const result = await service.handle(
+      await expect(service.handle(
         'currentBranch',
         { dir: '/../../../../etc' },
         mockSocket
-      );
-
-      // currentBranch returns null for invalid repos (no error thrown)
-      expect(result.branch).toBeNull();
+      )).rejects.toMatchObject({ code: ErrorCode.GIT_OPERATION_FAILED });
     });
   });
 
@@ -650,6 +648,20 @@ describe('GitService', () => {
 
       expect(result.branch).toBeNull();
       expect(errorLog).not.toHaveBeenCalled();
+    });
+
+    // "No branch" made the editor take HEAD for detached: Checkout Commit then left the branch where it was
+    it('fails, rather than answer no branch, when the branch cannot be read', async () => {
+      await fs.mkdir(path.join(testRoot, 'plain'));
+      await expect(service.handle('currentBranch', { dir: '/plain' }, mockSocket))
+        .rejects.toMatchObject({ code: ErrorCode.GIT_OPERATION_FAILED });
+
+      // A HEAD Git can't read
+      await fs.writeFile(path.join(repoPath, '.git', 'HEAD'), 'not a ref\n');
+      await expect(service.handle('currentBranch', { dir: '/repo' }, mockSocket))
+        .rejects.toMatchObject({ code: ErrorCode.GIT_OPERATION_FAILED });
+      await expect(service.handle('currentBranch', { dir: '/repo', fullname: true }, mockSocket))
+        .rejects.toMatchObject({ code: ErrorCode.GIT_OPERATION_FAILED });
     });
   });
 
@@ -1318,14 +1330,12 @@ describe('GitService', () => {
     });
 
     it('should handle invalid git directories', async () => {
-      // currentBranch catches errors and returns null for detached/invalid repos
-      const result = await service.handle(
+      // A branch that can't be read is not a detached HEAD
+      await expect(service.handle(
         'currentBranch',
         { dir: '/nonexistent' },
         mockSocket
-      );
-
-      expect(result.branch).toBeNull();
+      )).rejects.toMatchObject({ code: ErrorCode.GIT_OPERATION_FAILED });
     });
   });
 
@@ -2103,32 +2113,25 @@ describe('GitService', () => {
     });
 
     describe('add command', () => {
-      it('should reject filenames starting with dash', async () => {
+      it('should stage a file whose name starts with a dash, not take it for an option', async () => {
         await fs.writeFile(path.join(repoPath, '-evil.txt'), 'content');
 
-        await expect(
-          service.handle(
-            'add',
-            { dir: '/repo', filepaths: ['-evil.txt'] },
-            mockSocket
-          )
-        ).rejects.toMatchObject({
-          code: ErrorCode.INVALID_PATH,
-          message: expect.stringContaining('cannot start with dash'),
-        });
+        const result = await service.handle('add', { dir: '/repo', filepaths: ['-evil.txt'] }, mockSocket);
+
+        expect(result.success).toBe(true);
+        const stdout = await execGit(['diff', '--cached', '--name-only'], repoPath);
+        expect(stdout.trim()).toBe('-evil.txt');
       });
 
-      it('should reject filenames starting with a colon, which git reads as pathspec magic', async () => {
+      it('should read names starting with a colon as file names, not pathspec magic', async () => {
         await fs.writeFile(path.join(repoPath, 'a.txt'), 'content');
         await fs.writeFile(path.join(repoPath, 'b.txt'), 'content');
 
+        // No such files: as magic they would stage the whole repository, or all but a.txt
         for (const pathspec of [':/', ':(exclude)a.txt', ':!a.txt']) {
           await expect(
             service.handle('add', { dir: '/repo', filepaths: [pathspec] }, mockSocket)
-          ).rejects.toMatchObject({
-            code: ErrorCode.INVALID_PATH,
-            message: expect.stringContaining('cannot start with colon'),
-          });
+          ).rejects.toMatchObject({ code: ErrorCode.GIT_OPERATION_FAILED });
         }
         // Nothing was staged
         const stdout = await execGit(['diff', '--cached', '--name-only'], repoPath);
@@ -2184,20 +2187,14 @@ describe('GitService', () => {
         expect(result.success).toBe(true);
       });
 
-      it('should reject when any filename in array is malicious', async () => {
+      it('should stage every name in an array, one starting with a dash too', async () => {
         await fs.writeFile(path.join(repoPath, 'good.txt'), 'content');
         await fs.writeFile(path.join(repoPath, '-evil.txt'), 'content');
 
-        await expect(
-          service.handle(
-            'add',
-            { dir: '/repo', filepaths: ['good.txt', '-evil.txt'] },
-            mockSocket
-          )
-        ).rejects.toMatchObject({
-          code: ErrorCode.INVALID_PATH,
-          message: expect.stringContaining('cannot start with dash'),
-        });
+        await service.handle('add', { dir: '/repo', filepaths: ['good.txt', '-evil.txt'] }, mockSocket);
+
+        const stdout = await execGit(['diff', '--cached', '--name-only'], repoPath);
+        expect(stdout.split('\n').sort()).toEqual(['-evil.txt', 'good.txt']);
       });
     });
 
@@ -2208,17 +2205,14 @@ describe('GitService', () => {
         await execGit(['commit', '-m', 'Initial'], repoPath);
       });
 
-      it('should reject filenames starting with dash', async () => {
-        await expect(
-          service.handle(
-            'remove',
-            { dir: '/repo', filepaths: ['-evil.txt'] },
-            mockSocket
-          )
-        ).rejects.toMatchObject({
-          code: ErrorCode.INVALID_PATH,
-          message: expect.stringContaining('cannot start with dash'),
-        });
+      it('should unstage a new file whose name starts with a dash', async () => {
+        await fs.writeFile(path.join(repoPath, '-evil.txt'), 'content');
+        await execGit(['add', '--', '-evil.txt'], repoPath);
+
+        await service.handle('remove', { dir: '/repo', filepaths: ['-evil.txt'] }, mockSocket);
+
+        const stdout = await execGit(['ls-files'], repoPath);
+        expect(stdout.trim()).toBe('file.txt');
       });
 
       it('should reject filenames with control characters', async () => {
@@ -2234,13 +2228,9 @@ describe('GitService', () => {
         });
       });
 
-      it('should reject filenames starting with a colon', async () => {
-        await expect(
-          service.handle('remove', { dir: '/repo', filepaths: [':/'] }, mockSocket)
-        ).rejects.toMatchObject({
-          code: ErrorCode.INVALID_PATH,
-          message: expect.stringContaining('cannot start with colon'),
-        });
+      it('should read a name starting with a colon as a file name', async () => {
+        // No such file; as magic, ":/" would drop the whole repository from the index
+        await service.handle('remove', { dir: '/repo', filepaths: [':/'] }, mockSocket);
         // file.txt is still tracked
         const stdout = await execGit(['ls-files'], repoPath);
         expect(stdout.trim()).toBe('file.txt');
@@ -2267,41 +2257,37 @@ describe('GitService', () => {
         await execGit(['commit', '-m', 'Initial'], repoPath);
       });
 
-      it('should reject single filepath starting with dash', async () => {
-        await expect(
-          service.handle(
-            'resetIndex',
-            { dir: '/repo', filepath: '-evil.txt' },
-            mockSocket
-          )
-        ).rejects.toMatchObject({
-          code: ErrorCode.INVALID_PATH,
-          message: expect.stringContaining('cannot start with dash'),
-        });
+      it('should unstage a single filepath starting with a dash', async () => {
+        await fs.writeFile(path.join(repoPath, '-evil.txt'), 'content');
+        await execGit(['add', '--', '-evil.txt'], repoPath);
+
+        await service.handle('resetIndex', { dir: '/repo', filepath: '-evil.txt' }, mockSocket);
+
+        const stdout = await execGit(['diff', '--cached', '--name-only'], repoPath);
+        expect(stdout.trim()).toBe('');
       });
 
-      it('should reject filepaths starting with a colon', async () => {
-        for (const params of [{ filepath: ':/' }, { filepaths: [':(exclude)file.txt'] }]) {
-          await expect(
-            service.handle('resetIndex', { dir: '/repo', ...params }, mockSocket)
-          ).rejects.toMatchObject({
-            code: ErrorCode.INVALID_PATH,
-            message: expect.stringContaining('cannot start with colon'),
-          });
+      it('should read filepaths starting with a colon as file names', async () => {
+        await fs.writeFile(path.join(repoPath, 'file.txt'), 'changed');
+        await execGit(['add', 'file.txt'], repoPath);
+
+        // No such files; as magic they would unstage the whole repository, or all but file.txt
+        for (const params of [{ filepath: ':/' }, { filepaths: [':(exclude)other.txt'] }]) {
+          await service.handle('resetIndex', { dir: '/repo', ...params }, mockSocket);
         }
+        const stdout = await execGit(['diff', '--cached', '--name-only'], repoPath);
+        expect(stdout.trim()).toBe('file.txt');
       });
 
-      it('should reject filepaths array with dash-prefixed filename', async () => {
-        await expect(
-          service.handle(
-            'resetIndex',
-            { dir: '/repo', filepaths: ['-evil.txt'] },
-            mockSocket
-          )
-        ).rejects.toMatchObject({
-          code: ErrorCode.INVALID_PATH,
-          message: expect.stringContaining('cannot start with dash'),
-        });
+      it('should unstage every filepath in an array, one starting with a dash too', async () => {
+        await fs.writeFile(path.join(repoPath, '-evil.txt'), 'content');
+        await fs.writeFile(path.join(repoPath, 'file.txt'), 'changed');
+        await execGit(['add', '--', '-evil.txt', 'file.txt'], repoPath);
+
+        await service.handle('resetIndex', { dir: '/repo', filepaths: ['-evil.txt', 'file.txt'] }, mockSocket);
+
+        const stdout = await execGit(['diff', '--cached', '--name-only'], repoPath);
+        expect(stdout.trim()).toBe('');
       });
 
       it('should reject filepath with DEL character', async () => {
@@ -2346,43 +2332,102 @@ describe('GitService', () => {
     });
 
     describe('flag injection via -- separator', () => {
+      // The -- separator keeps them file names
       it('should safely handle files that look like git flags in add', async () => {
-        // This test verifies that the -- separator prevents flag injection
-        // Even though the filename starts with -, it's sanitized before reaching git
-        await expect(
-          service.handle(
-            'add',
-            { dir: '/repo', filepaths: ['--version'] },
-            mockSocket
-          )
-        ).rejects.toMatchObject({
-          code: ErrorCode.INVALID_PATH,
-        });
+        await fs.writeFile(path.join(repoPath, '--version'), 'content');
+
+        await service.handle('add', { dir: '/repo', filepaths: ['--version'] }, mockSocket);
+
+        const stdout = await execGit(['diff', '--cached', '--name-only'], repoPath);
+        expect(stdout.trim()).toBe('--version');
       });
 
       it('should safely handle files that look like git flags in remove', async () => {
-        await expect(
-          service.handle(
-            'remove',
-            { dir: '/repo', filepaths: ['--help'] },
-            mockSocket
-          )
-        ).rejects.toMatchObject({
-          code: ErrorCode.INVALID_PATH,
-        });
+        await fs.writeFile(path.join(repoPath, '--help'), 'content');
+        await execGit(['add', '--', '--help'], repoPath);
+
+        await service.handle('remove', { dir: '/repo', filepaths: ['--help'] }, mockSocket);
+
+        const stdout = await execGit(['ls-files'], repoPath);
+        expect(stdout.trim()).toBe('');
+        expect(await fs.readFile(path.join(repoPath, '--help'), 'utf8')).toBe('content');
       });
 
       it('should safely handle files that look like git flags in resetIndex', async () => {
-        await expect(
-          service.handle(
-            'resetIndex',
-            { dir: '/repo', filepath: '--cached' },
-            mockSocket
-          )
-        ).rejects.toMatchObject({
-          code: ErrorCode.INVALID_PATH,
-        });
+        await fs.writeFile(path.join(repoPath, '--cached'), 'content');
+        await execGit(['add', '--', '--cached'], repoPath);
+
+        await service.handle('resetIndex', { dir: '/repo', filepath: '--cached' }, mockSocket);
+
+        const stdout = await execGit(['diff', '--cached', '--name-only'], repoPath);
+        expect(stdout.trim()).toBe('');
+        // The file itself is left alone
+        expect(await fs.readFile(path.join(repoPath, '--cached'), 'utf8')).toBe('content');
       });
+    });
+  });
+
+  // At the top level, Git reads "-x" and "--help" as options and ":x" as pathspec magic unless told otherwise
+  describe('files named -x, :x and --help', () => {
+    const names = ['-x', ':x', '--help'];
+    const blobOid = (text: string) => {
+      const body = Buffer.from(text);
+      return crypto.createHash('sha1').update(Buffer.concat([Buffer.from(`blob ${body.length}\0`), body])).digest('hex');
+    };
+    const staged = async () => (await execGit(['diff', '--cached', '--name-only', '-z'], repoPath)).split('\0').filter(Boolean).sort();
+
+    beforeEach(async () => {
+      await initRepoOnMain(repoPath);
+      await execGit(['config', 'user.email', 'test@example.com'], repoPath);
+      await execGit(['config', 'user.name', 'Test User'], repoPath);
+      // "x" is ignored; ":x" is not, but read as magic it is checked as "x"
+      await fs.writeFile(path.join(repoPath, '.gitignore'), 'x\n:y\n');
+      await execGit(['add', '.gitignore'], repoPath);
+      await execGit(['commit', '-m', 'ignore'], repoPath);
+      for (const name of names) await fs.writeFile(path.join(repoPath, name), `${name} 1\n`);
+    });
+
+    it('stages them, finds their staged and committed text, and unstages them', async () => {
+      // Stage (new files)
+      await service.handle('add', { dir: '/repo', filepaths: names }, mockSocket);
+      expect(await staged()).toEqual([...names].sort());
+      for (const name of names) {
+        // The diff's and discard's look-up of the staged text
+        expect(await service.handle('getOidAtPath', { dir: '/repo', path: name, stage: 0 }, mockSocket)).toEqual({ oid: blobOid(`${name} 1\n`) });
+      }
+
+      // Unstage new files (git rm --cached)
+      await service.handle('remove', { dir: '/repo', filepaths: names }, mockSocket);
+      expect(await staged()).toEqual([]);
+
+      // Committed, then changed: stage the change, find the committed text, unstage the change
+      await service.handle('add', { dir: '/repo', filepaths: names }, mockSocket);
+      await service.handle('commit', { dir: '/repo', message: 'names', author: { name: 'Test', email: 'test@example.com' } }, mockSocket);
+      const tree = await execGit(['rev-parse', 'HEAD^{tree}'], repoPath);
+      for (const name of names) await fs.writeFile(path.join(repoPath, name), `${name} 2\n`);
+      await service.handle('add', { dir: '/repo', filepaths: names }, mockSocket);
+      expect(await staged()).toEqual([...names].sort());
+      for (const name of names) {
+        expect(await service.handle('getOidAtPath', { dir: '/repo', path: name, tree }, mockSocket)).toEqual({ oid: blobOid(`${name} 1\n`) });
+        expect(await service.handle('getOidAtPath', { dir: '/repo', path: name, stage: 0 }, mockSocket)).toEqual({ oid: blobOid(`${name} 2\n`) });
+      }
+      await service.handle('resetIndex', { dir: '/repo', filepaths: names }, mockSocket);
+      expect(await staged()).toEqual([]);
+      await service.handle('add', { dir: '/repo', filepaths: [names[0]] }, mockSocket);
+      await service.handle('resetIndex', { dir: '/repo', filepath: names[0] }, mockSocket);
+      expect(await staged()).toEqual([]);
+    });
+
+    it('checks a name starting with a colon for ignores as that file', async () => {
+      await fs.writeFile(path.join(repoPath, ':y'), 'ignored');
+      await fs.writeFile(path.join(repoPath, 'x'), 'ignored');
+
+      expect(await service.handle('isIgnored', { dir: '/repo', filepath: ':x' }, mockSocket)).toBe(false);
+      expect(await service.handle('isIgnored', { dir: '/repo', filepath: ':y' }, mockSocket)).toBe(true);
+      expect(await service.handle('isIgnored', { dir: '/repo', filepath: 'x' }, mockSocket)).toBe(true);
+      expect(await service.handle('isIgnored', { dir: '/repo', filepath: '-x' }, mockSocket)).toBe(false);
+      expect(await service.handle('bulkIsIgnored', { dir: '/repo', filepaths: [':x', ':y', 'x', '-x', '--help'] }, mockSocket))
+        .toEqual([0, 1, 1, 0, 0]);
     });
   });
 

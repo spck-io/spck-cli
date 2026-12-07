@@ -14,6 +14,12 @@ import { hasParentSegment, isPathInside, linksStayInside, toRelativeClientPath }
 import { GitCommandError, classifyGitFailure } from '../utils/git-errors.js';
 import { withEnglishGitMessages } from '../utils/git-locale.js';
 
+// check-ignore refuses --literal-pathspecs, and reads a leading ":" as pathspec magic (":x" would be checked as
+// "x"): "./" before such a name keeps it a file name
+function literalIgnorePath(filepath: string): string {
+  return filepath.startsWith(':') ? `./${filepath}` : filepath;
+}
+
 // The askpass script's secret for the Git run that started it (setupAskpass)
 const ASKPASS_TOKEN_VAR = 'SPCK_ASKPASS_TOKEN';
 // A prompt and the secret fit well within this
@@ -379,30 +385,15 @@ export class GitService {
   }
 
   /**
-   * Sanitize filename to prevent command injection
-   * Rejects filenames that could be interpreted as git flags or contain control characters.
-   * Commands given these names run with --literal-pathspecs, so "[id]", "*" and
-   * "?" in a name match only that file, not a pattern ("app/[id]/page.tsx"
-   * would otherwise also match "app/i/page.tsx").
+   * Check a filename before it is given to git.
+   * Every command given these names puts them after "--", so "-x" and "--help"
+   * are files, not options, and runs with --literal-pathspecs, so ":x" is a
+   * file, not pathspec magic (":/" would mean the whole repository), and
+   * "[id]", "*" and "?" match only that file, not a pattern ("app/[id]/page.tsx"
+   * would otherwise also match "app/i/page.tsx"). Names with control
+   * characters are refused.
    */
   private sanitizeFilename(filename: string): string {
-    // Reject filenames starting with dash (potential git flag injection)
-    if (filename.startsWith('-')) {
-      throw createRPCError(
-        ErrorCode.INVALID_PATH,
-        'Invalid filename: cannot start with dash (potential command injection)'
-      );
-    }
-
-    // Reject a leading colon: git reads it as pathspec magic even after "--"
-    // (":/" means the whole repository, ":(exclude)x" everything but x)
-    if (filename.startsWith(':')) {
-      throw createRPCError(
-        ErrorCode.INVALID_PATH,
-        'Invalid filename: cannot start with colon (git pathspec magic)'
-      );
-    }
-
     // Reject newlines (could break git command parsing) - check before general control chars
     if (filename.includes('\n') || filename.includes('\r')) {
       throw createRPCError(
@@ -597,8 +588,8 @@ export class GitService {
     try {
       // If stage is provided, read from git index at that stage
       if (stage !== undefined) {
-        // NUL-delimited, so Git doesn't quote names like "café.txt"
-        const { stdout } = await this.execGit(['ls-files', '-z', '--stage', '--', path], { cwd: dir });
+        // NUL-delimited, so Git doesn't quote names like "café.txt"; literally, so ":x" and "[id]" are that file
+        const { stdout } = await this.execGit(['--literal-pathspecs', 'ls-files', '-z', '--stage', '--', path], { cwd: dir });
 
         // Parse output: <mode> <hash> <stage> <path>
         // Example: "100644 abc123... 0	path/to/file.txt"
@@ -622,7 +613,7 @@ export class GitService {
 
       // If tree is provided, read from tree object (original behavior)
       if (tree) {
-        const { stdout } = await this.execGit(['ls-tree', this.sanitizeRef(tree), '--', path], { cwd: dir });
+        const { stdout } = await this.execGit(['--literal-pathspecs', 'ls-tree', this.sanitizeRef(tree), '--', path], { cwd: dir });
         const match = stdout.trim().match(/^(\d+)\s+(\w+)\s+([a-f0-9]+)\s+(.+)$/);
         if (match) {
           return { oid: match[3] };
@@ -670,18 +661,17 @@ export class GitService {
   }
 
   /**
-   * Get current branch
+   * Get current branch: null for a detached HEAD (symbolic-ref --quiet exits 1).
+   * A read that fails otherwise (not a repository, a broken HEAD, Git stopped)
+   * fails, rather than answer "no branch": the editor would take HEAD for
+   * detached, and Checkout Commit would leave the branch where it was.
    */
   private async currentBranch(dir: string, params: any): Promise<any> {
-    try {
-      const args = params.fullname
-        ? ['symbolic-ref', '--quiet', 'HEAD']
-        : ['symbolic-ref', '--quiet', '--short', 'HEAD'];
-      const { stdout, code } = await this.execGit(args, { cwd: dir, acceptExitCodes: [1] });
-      return { branch: code === 0 ? stdout.trim() : null };
-    } catch {
-      return { branch: null }; // Detached HEAD
-    }
+    const args = params.fullname
+      ? ['symbolic-ref', '--quiet', 'HEAD']
+      : ['symbolic-ref', '--quiet', '--short', 'HEAD'];
+    const { stdout, code } = await this.execGit(args, { cwd: dir, acceptExitCodes: [1] });
+    return { branch: code === 0 ? stdout.trim() : null };
   }
 
   /**
@@ -1377,13 +1367,13 @@ export class GitService {
       if (match) {
         const subDir = path.join(dir, match.submodulePath);
         // Exit code 0 = ignored, exit code 1 = not ignored
-        const result = await this.execGit(['check-ignore', '--', match.relativePath], { cwd: subDir, acceptExitCodes: [1] });
+        const result = await this.execGit(['check-ignore', '--', literalIgnorePath(match.relativePath)], { cwd: subDir, acceptExitCodes: [1] });
         return result.code === 0;
       }
     }
 
     // Exit code 0 = ignored, exit code 1 = not ignored
-    const result = await this.execGit(['check-ignore', '--', filepath], { cwd: dir, acceptExitCodes: [1] });
+    const result = await this.execGit(['check-ignore', '--', literalIgnorePath(filepath)], { cwd: dir, acceptExitCodes: [1] });
     return result.code === 0;
   }
 
@@ -1394,13 +1384,14 @@ export class GitService {
   private async checkIgnorePaths(cwd: string, filepaths: string[]): Promise<Set<string>> {
     if (filepaths.length === 0) return new Set();
     if (!(await this.isGitRepo(cwd))) return new Set();
-    // Exit code 1 means none are ignored - this is expected
+    // Exit code 1 means none are ignored - this is expected. Git answers with the paths as given
+    const given = new Map(filepaths.map((p) => [literalIgnorePath(p), p]));
     const result = await this.execGit(['check-ignore', '--stdin', '-z'], {
       cwd,
-      input: filepaths.join('\0') + '\0',
+      input: [...given.keys()].join('\0') + '\0',
       acceptExitCodes: [1]
     });
-    return new Set(result.stdout.split('\0').filter(p => p.length > 0));
+    return new Set(result.stdout.split('\0').filter(p => p.length > 0).map((p) => given.get(p) ?? p));
   }
 
   /**
