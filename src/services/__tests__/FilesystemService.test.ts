@@ -690,6 +690,120 @@ describe('FilesystemService', () => {
       expect(written).toEqual(bytes);
     });
 
+    // The editor sends a large file as writeBinaryChunk calls, then a writeBinary naming their chunkId
+    describe('chunked uploads', () => {
+      // A connection whose closing can be told
+      const connection = (id: string) => {
+        const listeners: Array<() => void> = [];
+        return {
+          ...mockSocket,
+          id,
+          on: vi.fn((event: string, listener: () => void) => {
+            if (event === 'disconnect') listeners.push(listener);
+          }),
+          close: () => listeners.forEach((listener) => listener()),
+        };
+      };
+      const chunk = (socket: any, chunkId: string, index: number, total: number, data: Buffer) =>
+        service.handle('writeBinaryChunk', { chunkId, index, total, data }, socket);
+      const finish = (socket: any, chunkId: string, name: string) =>
+        service.handle('writeBinary', { path: `/${name}`, chunkId }, socket);
+      const held = () => (service as any).uploadBytes as number;
+
+      afterEach(() => {
+        vi.useRealTimers();
+      });
+
+      it('writes the chunks of an upload as one file, and holds nothing after', async () => {
+        const socket = connection('c1');
+        await chunk(socket, 'u1', 1, 3, Buffer.from('bb'));
+        await chunk(socket, 'u1', 0, 3, Buffer.from('aa'));
+        await chunk(socket, 'u1', 2, 3, Buffer.from('c'));
+        expect(held()).toBe(5);
+        await finish(socket, 'u1', 'joined.bin');
+        expect(await fs.readFile(path.join(testRoot, 'joined.bin'), 'utf8')).toBe('aabbc');
+        expect(held()).toBe(0);
+      });
+
+      it('refuses an upload past the largest file allowed, and drops what it held', async () => {
+        service = new FilesystemService(testRoot, { maxFileSize: '1KB' });
+        const socket = connection('c1');
+        await chunk(socket, 'big', 0, 3, Buffer.alloc(600));
+        await expect(chunk(socket, 'big', 1, 3, Buffer.alloc(600))).rejects.toMatchObject({
+          code: ErrorCode.FILE_TOO_LARGE,
+          message: expect.stringContaining('1KB'),
+        });
+        expect(held()).toBe(0);
+        await expect(finish(socket, 'big', 'big.bin')).rejects.toMatchObject({ code: ErrorCode.INVALID_REQUEST });
+        expect(await fs.readdir(testRoot)).toEqual([]);
+      });
+
+      it('refuses chunks past what all uploads together may hold', async () => {
+        service = new FilesystemService(testRoot, { maxFileSize: '1KB' });
+        (service as any).uploadTotalLimit = () => 1500;
+        const socket = connection('c1');
+        await chunk(socket, 'a', 0, 2, Buffer.alloc(1000));
+        await expect(chunk(socket, 'b', 0, 2, Buffer.alloc(1000))).rejects.toMatchObject({
+          code: ErrorCode.FILE_TOO_LARGE,
+          message: expect.stringContaining('Too many uploads at once'),
+        });
+        // The first upload goes on
+        await chunk(socket, 'a', 1, 2, Buffer.alloc(10));
+        await finish(socket, 'a', 'a.bin');
+        expect((await fs.stat(path.join(testRoot, 'a.bin'))).size).toBe(1010);
+        expect(held()).toBe(0);
+      });
+
+      it('drops an upload whose chunks stop coming', async () => {
+        vi.useFakeTimers();
+        const socket = connection('c1');
+        await chunk(socket, 'slow', 0, 2, Buffer.from('aa'));
+        vi.advanceTimersByTime(FilesystemService.UPLOAD_IDLE_MS - 1000);
+        // A chunk keeps it alive
+        await chunk(socket, 'slow', 1, 2, Buffer.from('bb'));
+        vi.advanceTimersByTime(FilesystemService.UPLOAD_IDLE_MS - 1000);
+        expect(held()).toBe(4);
+        vi.advanceTimersByTime(2000);
+        expect(held()).toBe(0);
+        vi.useRealTimers();
+        await expect(finish(socket, 'slow', 'slow.bin')).rejects.toMatchObject({ code: ErrorCode.INVALID_REQUEST });
+      });
+
+      it('drops the uploads of a connection that closes, not another\'s', async () => {
+        const first = connection('c1');
+        const second = connection('c2');
+        await chunk(first, 'u1', 0, 2, Buffer.from('aa'));
+        await chunk(second, 'u2', 0, 2, Buffer.from('bb'));
+        first.close();
+        expect(held()).toBe(2);
+        await expect(finish(first, 'u1', 'one.bin')).rejects.toMatchObject({ code: ErrorCode.INVALID_REQUEST });
+        await chunk(second, 'u2', 1, 2, Buffer.from('c'));
+        await finish(second, 'u2', 'two.bin');
+        expect(await fs.readFile(path.join(testRoot, 'two.bin'), 'utf8')).toBe('bbc');
+        expect(held()).toBe(0);
+      });
+
+      it('writes nothing for an upload with a chunk missing', async () => {
+        const socket = connection('c1');
+        await chunk(socket, 'gap', 0, 3, Buffer.from('aa'));
+        await chunk(socket, 'gap', 1, 3, Buffer.from('bb'));
+        await expect(finish(socket, 'gap', 'gap.bin')).rejects.toMatchObject({
+          code: ErrorCode.INVALID_REQUEST,
+          message: expect.stringContaining('missing chunk 2'),
+        });
+        expect(await fs.readdir(testRoot)).toEqual([]);
+        expect(held()).toBe(0);
+      });
+
+      it('refuses chunks with an index outside their total', async () => {
+        const socket = connection('c1');
+        for (const [index, total] of [[-1, 2], [2, 2], [0.5, 2], [0, 0], [0, 1e9]]) {
+          await expect(chunk(socket, 'bad', index, total, Buffer.from('a'))).rejects.toMatchObject({ code: ErrorCode.INVALID_REQUEST });
+        }
+        expect(held()).toBe(0);
+      });
+    });
+
     it('should write binary file atomically via writeBinary', async () => {
       const bytes = Buffer.from([0x00, 0x01, 0x02, 0x03, 0xFF, 0xFE, 0xFD]);
 

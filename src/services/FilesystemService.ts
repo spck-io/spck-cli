@@ -13,11 +13,32 @@ import { parseFileSize } from '../config/config.js';
 import { logFsRead, logFsWrite } from '../utils/logger.js';
 import { hasParentSegment, isPathInside, linksStayInside, toRelativeClientPath, toRelativePosixPath } from '../utils/paths.js';
 
+// A chunked upload (writeBinaryChunk calls, then writeBinary with its chunkId), held in memory until it is written
+interface PendingUpload {
+  chunks: Map<number, Buffer>;
+  bytes: number;
+  total: number;
+  // The editor connection that sends it: its uploads go when it does
+  connectionId: string;
+  // Dropped when no chunk has come for a while
+  timer: NodeJS.Timeout;
+}
+
 export class FilesystemService {
+  // An upload with no chunk for this long has stopped arriving
+  static UPLOAD_IDLE_MS = 2 * 60 * 1000;
+  // All uploads together hold at most this much, or twice the largest file allowed if that is more
+  static UPLOAD_TOTAL_MIN_BYTES = 100 * 1024 * 1024;
+  // The editor sends 750 KB chunks; this leaves room for any chunk size it may use
+  static UPLOAD_MAX_CHUNKS = 10000;
+
   private resolvedRootPath: string;
   private realRootPath: string | null = null;
-  // Per-device upload chunk buffers: deviceId -> chunkId -> Map(index -> Buffer)
-  private uploadChunks: Map<string, Map<string, Map<number, Buffer>>> = new Map();
+  // Upload chunk buffers by device and chunkId (`${deviceId}\0${chunkId}`)
+  private uploads: Map<string, PendingUpload> = new Map();
+  private uploadBytes = 0;
+  // Connections whose closing drops their uploads
+  private uploadSockets: WeakSet<object> = new WeakSet();
 
   constructor(
     private rootPath: string,
@@ -75,7 +96,7 @@ export class FilesystemService {
           );
           return result;
         case 'writeBinaryChunk':
-          result = await this.storeUploadChunk(params, deviceId);
+          result = await this.storeUploadChunk(params, socket);
           return result;
         case 'writeBinary':
           result = await this.writeBinary(safePath!, params, deviceId);
@@ -435,23 +456,99 @@ export class FilesystemService {
   /**
    * Store a single upload chunk from the client (chunked binary upload protocol).
    * Returns { received: index, total } so the client can confirm receipt.
+   *
+   * Chunks wait in memory for the writeBinary that names their chunkId. An
+   * upload may hold no more than the largest file a write accepts, all uploads
+   * together no more than uploadTotalLimit(); an upload past either is dropped
+   * and refused. One whose chunks stop coming is dropped after UPLOAD_IDLE_MS,
+   * and a connection's uploads go when it closes.
    */
-  private async storeUploadChunk(params: any, deviceId: string): Promise<any> {
+  private async storeUploadChunk(params: any, socket: AuthenticatedSocket): Promise<any> {
+    const deviceId = socket.data.deviceId;
     const { chunkId, index, total, data } = params;
     if (!chunkId || index === undefined || !total) {
       throw createRPCError(ErrorCode.INVALID_REQUEST, 'writeBinaryChunk: missing chunkId, index, or total');
     }
-    if (!this.uploadChunks.has(deviceId)) {
-      this.uploadChunks.set(deviceId, new Map());
+    if (typeof chunkId !== 'string' || chunkId.length > 200
+      || !Number.isInteger(total) || total < 1 || total > FilesystemService.UPLOAD_MAX_CHUNKS
+      || !Number.isInteger(index) || index < 0 || index >= total) {
+      throw createRPCError(ErrorCode.INVALID_REQUEST, 'writeBinaryChunk: invalid chunkId, index, or total');
     }
-    const deviceMap = this.uploadChunks.get(deviceId)!;
-    if (!deviceMap.has(chunkId)) {
+    this.dropUploadsWhenClosed(socket);
+
+    const key = FilesystemService.uploadKey(deviceId, chunkId);
+    let upload = this.uploads.get(key);
+    if (upload && upload.total !== total) {
+      this.dropUpload(key);
+      throw createRPCError(ErrorCode.INVALID_REQUEST, `writeBinaryChunk: chunk total changed for chunkId ${chunkId}`);
+    }
+    const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data ?? []);
+    const added = chunk.length - (upload?.chunks.get(index)?.length ?? 0);
+
+    // Not more than a write would accept, nor more than all uploads may hold
+    const maxFileSize = parseFileSize(this.config.maxFileSize);
+    if ((upload?.bytes ?? 0) + added > maxFileSize) {
+      this.dropUpload(key);
+      throw createRPCError(
+        ErrorCode.FILE_TOO_LARGE,
+        `File too large: the upload passed ${this.config.maxFileSize}`,
+        { maxSize: maxFileSize }
+      );
+    }
+    const totalLimit = this.uploadTotalLimit();
+    if (this.uploadBytes + added > totalLimit) {
+      this.dropUpload(key);
+      throw createRPCError(
+        ErrorCode.FILE_TOO_LARGE,
+        `Too many uploads at once: more than ${totalLimit} bytes are waiting to be written. Try again when they are done`,
+        { maxSize: totalLimit }
+      );
+    }
+
+    if (!upload) {
       console.log(`📦 Binary upload: receiving ${total} chunks for chunkId ${chunkId}`);
-      deviceMap.set(chunkId, new Map());
+      upload = { chunks: new Map(), bytes: 0, total, connectionId: socket.id, timer: undefined as any };
+      this.uploads.set(key, upload);
     }
-    const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
-    deviceMap.get(chunkId)!.set(index, chunk);
+    upload.chunks.set(index, chunk);
+    upload.bytes += added;
+    this.uploadBytes += added;
+    clearTimeout(upload.timer);
+    upload.timer = setTimeout(() => {
+      console.log(`📦 Binary upload dropped: no chunk for ${FilesystemService.UPLOAD_IDLE_MS / 1000}s (chunkId ${chunkId})`);
+      this.dropUpload(key);
+    }, FilesystemService.UPLOAD_IDLE_MS);
+    upload.timer.unref?.();
     return { received: index, total };
+  }
+
+  private static uploadKey(deviceId: string, chunkId: string): string {
+    return `${deviceId}\0${chunkId}`;
+  }
+
+  /** What all uploads together may hold */
+  private uploadTotalLimit(): number {
+    return Math.max(FilesystemService.UPLOAD_TOTAL_MIN_BYTES, 2 * parseFileSize(this.config.maxFileSize));
+  }
+
+  private dropUpload(key: string): void {
+    const upload = this.uploads.get(key);
+    if (!upload) return;
+    clearTimeout(upload.timer);
+    this.uploadBytes -= upload.bytes;
+    this.uploads.delete(key);
+  }
+
+  /** The uploads a connection was sending go when it closes */
+  private dropUploadsWhenClosed(socket: AuthenticatedSocket): void {
+    if (this.uploadSockets.has(socket)) return;
+    this.uploadSockets.add(socket);
+    const connectionId = socket.id;
+    socket.on('disconnect', () => {
+      for (const [key, upload] of this.uploads) {
+        if (upload.connectionId === connectionId) this.dropUpload(key);
+      }
+    });
   }
 
   /**
@@ -462,23 +559,23 @@ export class FilesystemService {
   private async writeBinary(safePath: string, params: any, deviceId: string): Promise<any> {
     let buffer: Buffer;
     if (params.chunkId) {
-      // Assemble from uploaded chunks
-      const deviceMap = this.uploadChunks.get(deviceId);
-      const chunkMap = deviceMap?.get(params.chunkId);
-      if (!chunkMap) {
+      // Assemble from uploaded chunks. The upload goes either way: the editor sends another under a new chunkId
+      const key = typeof params.chunkId === 'string' ? FilesystemService.uploadKey(deviceId, params.chunkId) : '';
+      const upload = this.uploads.get(key);
+      if (!upload) {
         throw createRPCError(ErrorCode.INVALID_REQUEST, `writeBinary: no uploaded chunks found for chunkId ${params.chunkId}`);
       }
-      const total = chunkMap.size;
+      this.dropUpload(key);
+      const total = upload.total;
       const parts: Buffer[] = [];
       for (let i = 0; i < total; i++) {
-        const part = chunkMap.get(i);
+        const part = upload.chunks.get(i);
         if (!part) {
           throw createRPCError(ErrorCode.INVALID_REQUEST, `writeBinary: missing chunk ${i} for chunkId ${params.chunkId}`);
         }
         parts.push(part);
       }
       buffer = Buffer.concat(parts);
-      deviceMap!.delete(params.chunkId);
       console.log(`✅ Binary upload assembled: ${buffer.length} bytes from ${total} chunks`);
     } else {
       buffer = Buffer.isBuffer(params.data) ? params.data : Buffer.alloc(0);
